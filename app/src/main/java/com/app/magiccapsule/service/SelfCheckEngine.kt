@@ -135,6 +135,7 @@ object SelfCheckEngine {
                 "检测权限与服务绑定" to { checkPermissionsAndBindings(ctx) },
                 "深度探针：实测无 Shizuku 悬浮窗真实弹出能力" to { checkActualOverlayPermissionProbe(ctx) },
                 "检测品牌胶囊引擎与反射桥接" to { checkBrandEngineAndBridges(ctx) },
+                "深度探针：荣耀 Framework Ex 原生扩展实测" to { checkHonorFrameworkExProbe(ctx) },
                 "检测系统属性与 LTPO 帧率档位" to { checkSystemPropAndLod(ctx) },
                 "检测导航传感器与 GNSS 定位源" to { checkSensorsAndLocationProviders(ctx) },
                 "检测传入对话消息解析器" to { checkInboundConversationParser() },
@@ -456,6 +457,36 @@ object SelfCheckEngine {
             title = "厂商胶囊引擎与反射桥接调用",
             status = status,
             summary = displayName,
+            detail = detail
+        )
+    }
+
+    private fun checkHonorFrameworkExProbe(ctx: Context): SelfCheckItem {
+        val r = com.app.magiccapsule.capsule.honor.HonorFrameworkExBridge.probeAllCapabilities(ctx)
+        val isHonor = DeviceBrandRouter.currentEngine == DeviceBrandRouter.BrandEngine.HONOR_MAGIC_CAPSULE
+        val status = when {
+            r.audioFocusMethodFound && r.playbackActiveMethodFound && r.notifExMethodFound -> CheckStatus.PASS
+            !isHonor -> CheckStatus.PASS
+            else -> CheckStatus.WARN
+        }
+        val summary = if (!isHonor) {
+            "当前非荣耀 MagicOS 设备，已自动跳过原生 Ex 扩展并安全降级"
+        } else {
+            "音频焦点=${if (r.audioFocusMethodFound) "就绪" else "缺失"} · 活跃流=${if (r.playbackActiveMethodFound) "就绪" else "缺失"} · 通知Ex=${if (r.notifExMethodFound) "就绪" else "缺失"}"
+        }
+        val detail = buildString {
+            appendLine("AudioManagerEx.getAudioFocusInfoEx(): ${r.audioFocusSample}")
+            appendLine("AudioPlaybackConfigurationEx.isActive(): ${if (r.playbackActiveMethodFound) "已挂载(当前活跃流=${r.playbackActiveCount})" else "不可用"}")
+            appendLine("NotificationManagerEx.setAppName/setShowActionIcon: ${if (r.notifExMethodFound) "已挂载" else "不可用"}")
+            appendLine("RefreshRateDecisionEx.isHRRCustomSupported(): ${r.hrrCustomSupported ?: "不可用"}")
+            append("AudioManagerEx.isCommunicationActive(): ${r.commActive ?: "不可用"}")
+        }
+        return SelfCheckItem(
+            id = "honor_framework_ex_probe",
+            category = CheckCategory.ENV_AND_CALLS,
+            title = "荣耀 Framework Ex 原生扩展实测",
+            status = status,
+            summary = summary,
             detail = detail
         )
     }

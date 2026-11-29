@@ -58,7 +58,16 @@ object MagicCapsuleBridge {
         val getHnParcelable: Method?,
         val aodCls: Class<*>?,
         val setAodBackground: Method?,
-        val setAodData: Method?
+        val setAodData: Method?,
+        // MagicOS 10.0 (API 36) framework-magic.jar 新增扩展句柄（MagicOS 8/9 自动返回 null 优雅降级）
+        val setCustomBrandColor: Method?,
+        val setMainText: Method?,
+        val setSubText: Method?,
+        val setCapsuleType: Method?,
+        val setDynamicCardShowFlag: Method?,
+        val setTextChangeNeedAnim: Method?,
+        val setCardCustomColors: Method?,
+        val setDisplayDuration: Method?
     )
 
     private val handles: ReflectionHandles? by lazy {
@@ -128,6 +137,30 @@ object MagicCapsuleBridge {
                 setAodData = runCatching {
                     val ac = Class.forName("com.hihonor.android.app.CapsuleData\$AodData")
                     extraCls.getMethod("setAodData", ac)
+                }.getOrNull(),
+                setCustomBrandColor = runCatching {
+                    capsuleCls.getMethod("setCustomBrandColor", Int::class.javaPrimitiveType)
+                }.getOrNull(),
+                setMainText = runCatching {
+                    capsuleCls.getMethod("setMainText", CharSequence::class.java)
+                }.getOrNull(),
+                setSubText = runCatching {
+                    statusCls.getMethod("setSubText", CharSequence::class.java)
+                }.getOrNull(),
+                setCapsuleType = runCatching {
+                    statusCls.getMethod("setCapsuleType", Int::class.javaPrimitiveType)
+                }.getOrNull(),
+                setDynamicCardShowFlag = runCatching {
+                    statusCls.getMethod("setDynamicCardShowFlag", Int::class.javaPrimitiveType)
+                }.getOrNull(),
+                setTextChangeNeedAnim = runCatching {
+                    statusCls.getMethod("setTextChangeNeedAnim", Boolean::class.javaPrimitiveType)
+                }.getOrNull(),
+                setCardCustomColors = runCatching {
+                    statusCls.getMethod("setCardCustomColors", IntArray::class.java)
+                }.getOrNull(),
+                setDisplayDuration = runCatching {
+                    statusCls.getMethod("setDisplayDuration", Long::class.javaPrimitiveType)
                 }.getOrNull()
             )
         }.getOrNull()
@@ -218,6 +251,35 @@ object MagicCapsuleBridge {
         h.setControlCapsuleState.invoke(statusBarData, false)
         h.setDegreeLevel.invoke(statusBarData, 1)
 
+        // MagicOS 10.0 (API 36) StatusBarData 协议增强：
+        // TYPE_BUSINESS_DYNAMIC_SERVICE = 1；FLAG_SHOW_IN_IMMERSIVE(1) | FLAG_FORCE_SHOW_IN_APP(4) = 5
+        var magic10Count = 0
+        h.setCapsuleType?.let { m ->
+            if (runCatching { m.invoke(statusBarData, 1); true }.getOrDefault(false)) magic10Count++
+        }
+        h.setDynamicCardShowFlag?.let { m ->
+            if (runCatching { m.invoke(statusBarData, 1 or 4); true }.getOrDefault(false)) magic10Count++
+        }
+        h.setTextChangeNeedAnim?.let { m ->
+            if (runCatching { m.invoke(statusBarData, true); true }.getOrDefault(false)) magic10Count++
+        }
+        if (pillSub.isNotBlank()) {
+            h.setSubText?.let { m ->
+                if (runCatching { m.invoke(statusBarData, pillSub); true }.getOrDefault(false)) magic10Count++
+            }
+        }
+        h.setCardCustomColors?.let { m ->
+            val cardBg = config.resolveCardBgColor()
+            val accent = CapsuleConfig.parseColorSafe(config.accentColorHex, Color.parseColor("#FF34D399"))
+            if (runCatching { m.invoke(statusBarData, intArrayOf(cardBg, accent)); true }.getOrDefault(false)) magic10Count++
+        }
+        if (!isMediaPlayback) {
+            h.setDisplayDuration?.let { m ->
+                val durMs = config.capsuleHoldDurationSec.coerceIn(2, 60) * 1000L
+                if (runCatching { m.invoke(statusBarData, durMs); true }.getOrDefault(false)) magic10Count++
+            }
+        }
+
         // 对齐 HnMediaDynamicControllerImpl.updateRightImage：双图模板或媒体胶囊写入右侧状态第二图标
         var secondIconOk = false
         if (isMediaPlayback && config.template == CapsuleConfig.TEMPLATE_IMAGE_IMAGE && h.setSecondIcon != null) {
@@ -277,6 +339,12 @@ object MagicCapsuleBridge {
         h.setBrandColor.invoke(capsuleData, config.brandColor)
         h.setFirstIcon.invoke(capsuleData, icon)
         h.setMainContent.invoke(capsuleData, arrayOf(pillMain))
+        h.setMainText?.let { m ->
+            if (runCatching { m.invoke(capsuleData, pillMain); true }.getOrDefault(false)) magic10Count++
+        }
+        h.setCustomBrandColor?.let { m ->
+            if (runCatching { m.invoke(capsuleData, config.resolveCardBgColor()); true }.getOrDefault(false)) magic10Count++
+        }
         var pillRvOk = false
         if (config.useCompactPillRemoteViews && h.setMainContentRemoteViews != null) {
             pillRvOk = runCatching {
@@ -323,7 +391,7 @@ object MagicCapsuleBridge {
         AppLogger.i(
             "Capsule",
             "Bridge.attach 成功 tpl=${config.template} brand=${config.brandColor} biz=$pillBusiness " +
-                "main=$pillMain pillRv=$pillRvOk(${capsuleLyricPx.toInt()}px) hasSub=$hasSub secondIcon=$secondIconOk expandBtn=$expandOk aod=$aodOk iconBmp=${capsuleIconBitmap != null}"
+                "main=$pillMain pillRv=$pillRvOk(${capsuleLyricPx.toInt()}px) hasSub=$hasSub secondIcon=$secondIconOk expandBtn=$expandOk aod=$aodOk magic10=$magic10Count iconBmp=${capsuleIconBitmap != null}"
         )
     }
 }

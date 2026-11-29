@@ -1010,9 +1010,76 @@ fun BannerHijackSettingsPage(
                     )
                     Slider(
                         value = config.overlayBannerDurationSec.toFloat(),
-                        onValueChange = { onDurationChange(it.roundToInt().coerceIn(2, 15)) },
-                        valueRange = 2f..15f
+                        onValueChange = { onDurationChange(it.roundToInt().coerceIn(2, 30)) },
+                        valueRange = 2f..30f
                     )
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                        Text(
+                            text = "重要横幅超时收起为提醒胶囊（防错过）",
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.Medium
+                        )
+                        Text(
+                            text = "白名单应用、聊天消息、验证码、低电量等重要横幅到期不直接消失，自动收成顶部迷你胶囊待查，划掉即关闭",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Switch(
+                        checked = config.pinImportantBannerToPill,
+                        onCheckedChange = { c ->
+                            onUpdateConfig(true) { it.copy(pinImportantBannerToPill = c) }
+                        }
+                    )
+                }
+
+                val fgCtx = LocalContext.current
+                val hasUsageAccess = com.app.magiccapsule.service.ForegroundAppDetector.hasUsageStatsPermission(fgCtx)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                        Text(
+                            text = "按前台应用自动切换音乐/视频源",
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.Medium
+                        )
+                        Text(
+                            text = if (hasUsageAccess) {
+                                "已授权使用情况访问：前台为视频自动切视频，切回音乐或桌面/其他应用自动切回音乐"
+                            } else {
+                                "前台切视频自动显示视频，切非视频自动切回音乐（需授予使用情况访问权限）"
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Switch(
+                        checked = config.autoSwitchDualMediaByForeground,
+                        onCheckedChange = { c ->
+                            onUpdateConfig(true) { it.copy(autoSwitchDualMediaByForeground = c) }
+                            if (c && !hasUsageAccess) {
+                                com.app.magiccapsule.service.ForegroundAppDetector.openUsageStatsSettings(fgCtx)
+                            }
+                        }
+                    )
+                }
+                if (config.autoSwitchDualMediaByForeground && !hasUsageAccess) {
+                    OutlinedButton(
+                        onClick = { com.app.magiccapsule.service.ForegroundAppDetector.openUsageStatsSettings(fgCtx) },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("去授予「使用情况访问权限」（精准检测前台应用）")
+                    }
                 }
             }
         }
@@ -1664,11 +1731,14 @@ fun RuntimeLogViewerPage(
 ) {
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
-    val filters = remember { listOf("全部", "Notif", "Capsule", "Banner", "[E/") }
-    val filterLabels = remember { listOf("全部", "通知监听", "灵动胶囊", "顶层横幅", "仅错误") }
+    val filters = remember { listOf("全部", "/NotifMsg]", "/Notif]", "/Capsule]", "/Banner]", "[E/") }
+    val filterLabels = remember { listOf("全部", "消息记录", "通知监听", "灵动胶囊", "顶层横幅", "仅错误") }
     var selectedFilter by remember { mutableIntStateOf(0) }
     var reloadTick by remember { mutableIntStateOf(0) }
     var lines by remember { mutableStateOf<List<String>>(emptyList()) }
+    var recordNotifContent by remember {
+        mutableStateOf(runCatching { com.app.magiccapsule.data.CapsulePrefs(context).load().recordNotificationContentInLog }.getOrDefault(true))
+    }
 
     LaunchedEffect(reloadTick) {
         lines = withContext(Dispatchers.IO) { AppLogger.readLogs(context) }
@@ -1705,6 +1775,31 @@ fun RuntimeLogViewerPage(
         }
         Row(
             modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                Text("记录通知消息内容（本地防撤回）", style = MaterialTheme.typography.bodyMedium)
+                Text(
+                    text = "仅保存在本机私有日志中，切换「消息记录」即可回看好友撤回前发的内容",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            Switch(
+                checked = recordNotifContent,
+                onCheckedChange = { enabled ->
+                    recordNotifContent = enabled
+                    runCatching {
+                        val prefs = com.app.magiccapsule.data.CapsulePrefs(context)
+                        prefs.save(prefs.load().copy(recordNotificationContentInLog = enabled))
+                    }
+                    onStatusMessage(if (enabled) "已开启本地通知消息内容记录" else "已关闭通知消息内容记录")
+                }
+            )
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             OutlinedButton(
@@ -1732,18 +1827,34 @@ fun RuntimeLogViewerPage(
                 .fillMaxWidth()
                 .weight(1f)
         ) {
-            SelectionContainer {
+            if (filteredLines.isEmpty()) {
                 Column(
                     modifier = Modifier
                         .fillMaxSize()
-                        .verticalScroll(rememberScrollState())
                         .padding(12.dp)
                 ) {
                     Text(
-                        text = displayText,
+                        text = "暂无匹配的运行日志。",
                         style = MaterialTheme.typography.bodySmall,
                         fontFamily = FontFamily.Monospace
                     )
+                }
+            } else {
+                SelectionContainer {
+                    LazyColumn(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        items(filteredLines.size) { index ->
+                            Text(
+                                text = filteredLines[index],
+                                style = MaterialTheme.typography.bodySmall,
+                                fontFamily = FontFamily.Monospace
+                            )
+                        }
+                    }
                 }
             }
         }

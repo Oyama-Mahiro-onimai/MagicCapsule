@@ -23,6 +23,7 @@ class MagicCapsuleApp : Application() {
         val cfg = runCatching { CapsulePrefs(this).load() }.getOrNull()
         runCatching { ShizukuBridge.init {} }
         runCatching { VivoSuperXBridge.ensureStateReceiverRegistered(this) }
+        runCatching { com.app.magiccapsule.service.LrcNetworkRouteManager.onNetworkChanged(this, "app_start", forceProbe = true) }
         if (cfg != null) {
             runCatching { SystemStatusMonitor.syncMonitorRegistration(this, cfg) }
             runCatching { ResidentKeepAliveService.sync(this, cfg) }

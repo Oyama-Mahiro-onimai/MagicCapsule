@@ -50,7 +50,13 @@ class CapsulePrefs(context: Context) {
             enableOverlayBanner = sp.getBoolean("enable_overlay_banner", false),
             bannerIgnoreOngoing = sp.getBoolean("banner_ignore_ongoing", true),
             suppressSystemHeadsUp = sp.getBoolean("suppress_system_heads_up", false),
-            overlayBannerDurationSec = sp.getInt("overlay_banner_duration_sec", 4).coerceIn(2, 15),
+            overlayBannerDurationSec = sp.getInt("overlay_banner_duration_sec", 6).coerceIn(2, 30),
+            pinImportantBannerToPill = sp.getBoolean("pin_important_banner_to_pill", true),
+            autoSwitchDualMediaByForeground = sp.getBoolean("auto_switch_dual_media_fg", true),
+            customLrcSourceEnabled = sp.getBoolean("custom_lrc_source_enabled", false),
+            selectedLrcSources = (sp.getStringSet("selected_lrc_sources", null)?.toSet()
+                ?.takeIf { it.isNotEmpty() }
+                ?: setOf("KuGou", "NetEase", "QQMusic", "LrcApi", "LRCLIB")),
             overlayBannerOffsetXPx = sp.getInt("overlay_banner_offset_x_px", 0).coerceIn(-240, 240),
             overlayBannerOffsetYPx = sp.getInt("overlay_banner_offset_y_px", 0).coerceIn(-120, 360),
             overlayBannerPaddingVPx = sp.getInt("overlay_banner_padding_v_px", 36).coerceIn(8, 120),
@@ -144,7 +150,15 @@ class CapsulePrefs(context: Context) {
             universalPillAnchor = sp.getString("universal_pill_anchor", "below_notch") ?: "below_notch",
             universalPillOffsetXPx = sp.getInt("universal_pill_offset_x_px", 0).coerceIn(-360, 360),
             universalPillOffsetYPx = sp.getInt("universal_pill_offset_y_px", 0).coerceIn(0, 240),
-            enableBackgroundKeepAlive = sp.getBoolean("enable_background_keep_alive", true)
+            enableBackgroundKeepAlive = sp.getBoolean("enable_background_keep_alive", true),
+            bannerAnimationCurve = sp.getString("banner_animation_curve", CapsuleConfig.ANIM_CURVE_NONLINEAR_SPRING)
+                ?: CapsuleConfig.ANIM_CURVE_NONLINEAR_SPRING,
+            showLyricInUniversalMiniPill = sp.getBoolean("show_lyric_in_universal_mini_pill", true),
+            navTtsAudioMode = sp.getString("nav_tts_audio_mode", CapsuleConfig.TTS_AUDIO_DUCK)
+                ?: CapsuleConfig.TTS_AUDIO_DUCK,
+            recordNotificationContentInLog = sp.getBoolean("record_notification_content_in_log", true),
+            lockUniversalPillPosition = sp.getBoolean("lock_universal_pill_position", false),
+            pillLockMode = sp.getString("pill_lock_mode", CapsuleConfig.PILL_LOCK_NONE) ?: CapsuleConfig.PILL_LOCK_NONE
         )
         memoryCache = loaded
         return loaded
@@ -179,7 +193,11 @@ class CapsulePrefs(context: Context) {
             .putBoolean("enable_overlay_banner", config.enableOverlayBanner)
             .putBoolean("banner_ignore_ongoing", config.bannerIgnoreOngoing)
             .putBoolean("suppress_system_heads_up", config.suppressSystemHeadsUp)
-            .putInt("overlay_banner_duration_sec", config.overlayBannerDurationSec.coerceIn(2, 15))
+            .putInt("overlay_banner_duration_sec", config.overlayBannerDurationSec.coerceIn(2, 30))
+            .putBoolean("pin_important_banner_to_pill", config.pinImportantBannerToPill)
+            .putBoolean("auto_switch_dual_media_fg", config.autoSwitchDualMediaByForeground)
+            .putBoolean("custom_lrc_source_enabled", config.customLrcSourceEnabled)
+            .putStringSet("selected_lrc_sources", config.selectedLrcSources)
             .putInt("overlay_banner_offset_x_px", config.overlayBannerOffsetXPx.coerceIn(-240, 240))
             .putInt("overlay_banner_offset_y_px", config.overlayBannerOffsetYPx.coerceIn(-120, 360))
             .putInt("overlay_banner_padding_v_px", config.overlayBannerPaddingVPx.coerceIn(8, 120))
@@ -273,6 +291,12 @@ class CapsulePrefs(context: Context) {
             .putInt("universal_pill_offset_x_px", config.universalPillOffsetXPx.coerceIn(-360, 360))
             .putInt("universal_pill_offset_y_px", config.universalPillOffsetYPx.coerceIn(0, 240))
             .putBoolean("enable_background_keep_alive", config.enableBackgroundKeepAlive)
+            .putString("banner_animation_curve", config.bannerAnimationCurve)
+            .putBoolean("show_lyric_in_universal_mini_pill", config.showLyricInUniversalMiniPill)
+            .putString("nav_tts_audio_mode", config.navTtsAudioMode)
+            .putBoolean("record_notification_content_in_log", config.recordNotificationContentInLog)
+            .putBoolean("lock_universal_pill_position", config.lockUniversalPillPosition)
+            .putString("pill_lock_mode", config.pillLockMode)
             .apply()
     }
 }

@@ -184,6 +184,7 @@ class CapsuleOverlayAccessibilityService : AccessibilityService() {
     private var currentBannerIconView: ImageView? = null
     private var currentBannerTrackToken: String = ""
     private var currentBannerPackageName: String? = null
+    private var currentBannerAnimCurve: String = CapsuleConfig.ANIM_CURVE_NONLINEAR_SPRING
     private var currentBannerMediaDurMs: Long = 0L
     private var currentBannerMediaPosMs: Long = 0L
     private var currentBannerMediaAnchorElapsedMs: Long = 0L
@@ -419,7 +420,7 @@ class CapsuleOverlayAccessibilityService : AccessibilityService() {
                 val safeTop = getSafeTopOffsetPx(wm)
                 maxOf(safeTop, safeTop + config.overlayBannerOffsetYPx.coerceIn(0, 320))
             }
-            currentDurationMs = if (isPersistent) 60_000L else config.overlayBannerDurationSec.coerceIn(2, 15) * 1000L
+            currentDurationMs = if (isPersistent) 60_000L else config.overlayBannerDurationSec.coerceIn(2, 30) * 1000L
 
             val resolvedIcon = iconBitmap ?: NotificationIconStore.resolveAppIconBitmap(this, packageName)
             currentBannerLyricBtn = null
@@ -461,18 +462,36 @@ class CapsuleOverlayAccessibilityService : AccessibilityService() {
             }
 
             runCatching {
-                view.alpha = 1f
+                currentBannerAnimCurve = config.bannerAnimationCurve
+                val linearCurve = RenderPowerGovernor.isLinearCurve(currentBannerAnimCurve)
+                view.alpha = 0f
                 view.translationX = 0f
-                view.translationY = -dp(20f).toFloat()
+                view.translationY = -dp(if (linearCurve) 20f else 26f).toFloat()
+                view.scaleX = if (linearCurve) 1f else 0.92f
+                view.scaleY = if (linearCurve) 1f else 0.92f
                 wm.addView(view, lp)
                 currentOverlayView = view
                 currentBannerKey = notificationKey
                 currentBannerPackageName = packageName
-                view.animate().withLayer()
-                    .translationY(0f)
-                    .setDuration(200L)
-                    .setInterpolator(DecelerateInterpolator())
-                    .start()
+                val enterMs = SystemPropertyProfile.scaledAnimDurationMs(
+                    this@CapsuleOverlayAccessibilityService,
+                    if (linearCurve) 180L else 240L
+                )
+                if (enterMs > 0L) {
+                    view.animate().withLayer()
+                        .translationY(0f)
+                        .scaleX(1f)
+                        .scaleY(1f)
+                        .alpha(1f)
+                        .setDuration(enterMs)
+                        .setInterpolator(RenderPowerGovernor.resolveEnterInterpolator(currentBannerAnimCurve))
+                        .start()
+                } else {
+                    view.translationY = 0f
+                    view.scaleX = 1f
+                    view.scaleY = 1f
+                    view.alpha = 1f
+                }
 
                 mainHandler.postDelayed(autoDismissRunnable, currentDurationMs)
                 if (isMedia && mediaDurationMs > 0L && mediaPlaying) {
@@ -555,26 +574,42 @@ class CapsuleOverlayAccessibilityService : AccessibilityService() {
             return false
         }
 
+        private var dragMode = 0 // 0=none, 1=horizontal, 2=vertical
+        private var movedBeyondSlop = false
+
         override fun onInterceptTouchEvent(ev: MotionEvent): Boolean {
             when (ev.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
                     downRawX = ev.rawX
                     downRawY = ev.rawY
                     isSwiping = false
+                    dragMode = 0
+                    movedBeyondSlop = false
                     startedOnActionButton = isPointInsideActionButton(this, ev.rawX, ev.rawY)
                 }
                 MotionEvent.ACTION_MOVE -> {
                     val dx = ev.rawX - downRawX
                     val dy = ev.rawY - downRawY
+                    if (abs(dx) > touchSlop || abs(dy) > touchSlop) {
+                        movedBeyondSlop = true
+                    }
                     val threshold = if (startedOnActionButton) buttonSwipeThresholdPx else swipeThresholdPx
-                    if (abs(dx) > threshold && abs(dx) > abs(dy) * 1.8f) {
+                    if (abs(dx) > threshold && abs(dx) >= abs(dy) * 1.25f) {
                         isSwiping = true
+                        dragMode = 1
+                        mainHandler.removeCallbacks(autoDismissRunnable)
+                        return true
+                    }
+                    if (abs(dy) > threshold && abs(dy) > abs(dx) * 1.15f) {
+                        isSwiping = true
+                        dragMode = 2
                         mainHandler.removeCallbacks(autoDismissRunnable)
                         return true
                     }
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                     isSwiping = false
+                    dragMode = 0
                     startedOnActionButton = false
                 }
             }
@@ -586,77 +621,130 @@ class CapsuleOverlayAccessibilityService : AccessibilityService() {
         }
 
         override fun onTouchEvent(ev: MotionEvent): Boolean {
+            val curve = currentBannerAnimCurve
+            val linearCurve = RenderPowerGovernor.isLinearCurve(curve)
             when (ev.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
                     downRawX = ev.rawX
                     downRawY = ev.rawY
                     isSwiping = false
-                    alpha = 0.92f
+                    dragMode = 0
+                    movedBeyondSlop = false
+                    alpha = 0.94f
+                    if (!linearCurve) {
+                        animate().scaleX(0.985f).scaleY(0.985f).setDuration(80L).start()
+                    }
                     return true
                 }
                 MotionEvent.ACTION_MOVE -> {
                     val dx = ev.rawX - downRawX
                     val dy = ev.rawY - downRawY
-                    if (!isSwiping && abs(dx) > swipeThresholdPx && abs(dx) > abs(dy) * 1.5f) {
-                        isSwiping = true
-                        mainHandler.removeCallbacks(autoDismissRunnable)
+                    if (abs(dx) > touchSlop || abs(dy) > touchSlop) {
+                        movedBeyondSlop = true
                     }
-                    if (isSwiping) {
+                    if (dragMode == 0) {
+                        if (abs(dx) > swipeThresholdPx && abs(dx) >= abs(dy) * 1.25f) {
+                            isSwiping = true
+                            dragMode = 1
+                            mainHandler.removeCallbacks(autoDismissRunnable)
+                        } else if (abs(dy) > swipeThresholdPx && abs(dy) > abs(dx) * 1.15f) {
+                            isSwiping = true
+                            dragMode = 2
+                            mainHandler.removeCallbacks(autoDismissRunnable)
+                        }
+                    }
+                    if (dragMode == 1) {
                         translationX = dx
                         val w = width.coerceAtLeast(1).toFloat()
                         alpha = (1f - abs(dx) / (w * 0.85f)).coerceIn(0.15f, 1f)
                         return true
+                    } else if (dragMode == 2) {
+                        if (dy < 0f) {
+                            translationY = dy
+                            val h = height.coerceAtLeast(dp(72f)).toFloat()
+                            val ratio = (abs(dy) / (h * 1.15f)).coerceIn(0f, 1f)
+                            alpha = (1f - ratio * 0.8f).coerceIn(0.18f, 1f)
+                            if (!linearCurve) {
+                                val sc = (1f - ratio * 0.08f).coerceIn(0.90f, 1f)
+                                scaleX = sc
+                                scaleY = sc
+                            }
+                        } else {
+                            translationY = dy * 0.22f
+                        }
+                        return true
                     }
+                    return true
                 }
                 MotionEvent.ACTION_UP -> {
-                    alpha = 1f
-                    if (isSwiping) {
-                        val dx = ev.rawX - downRawX
+                    val dx = ev.rawX - downRawX
+                    val dy = ev.rawY - downRawY
+                    val exitMs = SystemPropertyProfile.scaledAnimDurationMs(this@CapsuleOverlayAccessibilityService, if (linearCurve) 150L else 185L)
+                    val snapMs = SystemPropertyProfile.scaledAnimDurationMs(this@CapsuleOverlayAccessibilityService, if (linearCurve) 160L else 230L)
+                    if (dragMode == 1) {
                         val w = width.coerceAtLeast(1).toFloat()
-                        if (abs(dx) > w * 0.28f) {
+                        if (abs(dx) > w * 0.26f) {
                             val targetX = if (dx > 0f) w * 1.15f else -w * 1.15f
-                            animate()
-                                .translationX(targetX)
-                                .alpha(0f)
-                                .setDuration(160L)
-                                .setInterpolator(AccelerateInterpolator())
+                            animate().translationX(targetX).alpha(0f)
+                                .setDuration(exitMs.coerceAtLeast(1L))
+                                .setInterpolator(RenderPowerGovernor.resolveExitInterpolator(curve))
                                 .withEndAction { removeViewImmediate() }
                                 .start()
                         } else {
-                            animate()
-                                .translationX(0f)
-                                .alpha(1f)
-                                .setDuration(180L)
-                                .setInterpolator(DecelerateInterpolator())
-                                .start()
-                            mainHandler.removeCallbacks(autoDismissRunnable)
-                            mainHandler.postDelayed(autoDismissRunnable, currentDurationMs)
+                            snapBackA11y(snapMs, curve)
                         }
                         isSwiping = false
+                        dragMode = 0
+                        return true
+                    } else if (dragMode == 2) {
+                        val h = height.coerceAtLeast(dp(72f)).toFloat()
+                        val dismissThreshold = maxOf(h * 0.28f, dp(34f).toFloat())
+                        if (dy < -dismissThreshold) {
+                            val targetY = -(h + dp(44f).toFloat())
+                            val anim = animate().translationY(targetY).alpha(0f)
+                                .setDuration(exitMs.coerceAtLeast(1L))
+                                .setInterpolator(RenderPowerGovernor.resolveExitInterpolator(curve))
+                            if (!linearCurve) anim.scaleX(0.92f).scaleY(0.92f)
+                            anim.withEndAction { removeViewImmediate() }.start()
+                        } else {
+                            snapBackA11y(snapMs, curve)
+                        }
+                        isSwiping = false
+                        dragMode = 0
                         return true
                     } else {
-                        // 未触发滑动时明确调用 performClick()，确保关闭自带按钮后点击横幅本体 100% 触发跳转
-                        performClick()
+                        alpha = 1f
+                        animate().scaleX(1f).scaleY(1f).setDuration(90L).start()
+                        if (!movedBeyondSlop) {
+                            performClick()
+                        }
                         return true
                     }
                 }
                 MotionEvent.ACTION_CANCEL -> {
-                    alpha = 1f
-                    if (isSwiping) {
-                        animate()
-                            .translationX(0f)
-                            .alpha(1f)
-                            .setDuration(180L)
-                            .setInterpolator(DecelerateInterpolator())
-                            .start()
-                        mainHandler.removeCallbacks(autoDismissRunnable)
-                        mainHandler.postDelayed(autoDismissRunnable, currentDurationMs)
-                        isSwiping = false
-                    }
+                    val snapMs = SystemPropertyProfile.scaledAnimDurationMs(this@CapsuleOverlayAccessibilityService, if (linearCurve) 150L else 210L)
+                    snapBackA11y(snapMs, curve)
+                    isSwiping = false
+                    dragMode = 0
+                    movedBeyondSlop = false
                     return true
                 }
             }
             return super.onTouchEvent(ev)
+        }
+
+        private fun snapBackA11y(durationMs: Long, curve: String) {
+            animate()
+                .translationX(0f)
+                .translationY(0f)
+                .scaleX(1f)
+                .scaleY(1f)
+                .alpha(1f)
+                .setDuration(durationMs.coerceAtLeast(1L))
+                .setInterpolator(RenderPowerGovernor.resolveSnapBackInterpolator(curve))
+                .start()
+            mainHandler.removeCallbacks(autoDismissRunnable)
+            mainHandler.postDelayed(autoDismissRunnable, currentDurationMs)
         }
     }
 

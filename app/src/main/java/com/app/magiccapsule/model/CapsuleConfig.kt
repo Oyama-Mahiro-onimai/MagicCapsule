@@ -55,7 +55,15 @@ data class CapsuleConfig(
     // 顶层横幅独立忽略高频常驻通知
     val bannerIgnoreOngoing: Boolean = true,
     val suppressSystemHeadsUp: Boolean = false,
-    val overlayBannerDurationSec: Int = 4,
+    val overlayBannerDurationSec: Int = 6,
+    /** 重要通知横幅（白名单/消息/验证码/来电/提醒等）超时后自动收起为顶部提醒胶囊，不直接消失防错过 */
+    val pinImportantBannerToPill: Boolean = true,
+    /** 双源共存时按前台应用自动切换：前台为视频应用切视频，前台为音乐或非视频应用切音乐 */
+    val autoSwitchDualMediaByForeground: Boolean = true,
+    /** 是否启用自定义 LRC 歌词词库筛选（关闭则按网络测速全词库智能路由） */
+    val customLrcSourceEnabled: Boolean = false,
+    /** 自定义启用的 LRC 歌词词库集合（KuGou / NetEase / QQMusic / LrcApi / LRCLIB） */
+    val selectedLrcSources: Set<String> = setOf("KuGou", "NetEase", "QQMusic", "LrcApi", "LRCLIB"),
     val overlayBannerOffsetXPx: Int = 0,
     val overlayBannerOffsetYPx: Int = 0,
     val overlayBannerPaddingVPx: Int = 36,
@@ -173,7 +181,19 @@ data class CapsuleConfig(
     val universalPillOffsetXPx: Int = 0,
     val universalPillOffsetYPx: Int = 0,
     // 独立静默后台防杀守护前台服务（防 MagicOS / OriginOS / HyperOS 杀后台）
-    val enableBackgroundKeepAlive: Boolean = true
+    val enableBackgroundKeepAlive: Boolean = true,
+    // 横幅与悬浮胶囊动画曲线：nonlinear_spring（非线性弹簧阻尼）/ nonlinear_smooth（非线性缓出）/ linear（标准线性匀速）
+    val bannerAnimationCurve: String = ANIM_CURVE_NONLINEAR_SPRING,
+    // 迷你悬浮胶囊是否显示实时歌词（关闭后仅显示歌名/应用名等基础信息）
+    val showLyricInUniversalMiniPill: Boolean = true,
+    // 导航 TTS 播报音频焦点策略：duck（压低媒体音量）/ pause（暂停媒体播完续播）/ mix（混音不压低）
+    val navTtsAudioMode: String = TTS_AUDIO_DUCK,
+    // 在本地运行日志中记录非音频/非常驻通知的完整消息内容（本地防撤回查看）
+    val recordNotificationContentInLog: Boolean = true,
+    // 锁定迷你悬浮胶囊/小圆点位置（开启后禁止拖拽移动防误触，长按菜单可解锁或恢复默认位置）
+    val lockUniversalPillPosition: Boolean = false,
+    // 迷你胶囊锁定模式：none(未锁) / guard(防误触锁：屏蔽点击拖拽，长按650ms原地秒解锁) / passthrough(系统级触摸穿透，下拉通知栏解锁)
+    val pillLockMode: String = PILL_LOCK_NONE
 ) {
     fun hasAnyDisplayEngine(): Boolean =
         enableCapsuleEngine || enableOverlayBanner || enableUniversalBannerMode
@@ -206,6 +226,30 @@ data class CapsuleConfig(
         const val LAYOUT_STANDARD = "standard"
         const val LAYOUT_HERO = "centered_hero"
         const val LAYOUT_MINIMAL = "minimal_info"
+
+        const val ANIM_CURVE_NONLINEAR_SPRING = "nonlinear_spring"
+        const val ANIM_CURVE_NONLINEAR_SMOOTH = "nonlinear_smooth"
+        const val ANIM_CURVE_LINEAR = "linear"
+
+        const val TTS_AUDIO_DUCK = "duck"
+        const val TTS_AUDIO_PAUSE = "pause"
+        const val TTS_AUDIO_MIX = "mix"
+
+        const val PILL_LOCK_NONE = "none"
+        const val PILL_LOCK_GUARD = "guard"
+        const val PILL_LOCK_PASSTHROUGH = "passthrough"
+
+        val ALL_TTS_AUDIO_MODES = listOf(
+            TTS_AUDIO_DUCK to "压低音量",
+            TTS_AUDIO_PAUSE to "暂停媒体",
+            TTS_AUDIO_MIX to "混音播报"
+        )
+
+        val ALL_ANIMATION_CURVES = listOf(
+            ANIM_CURVE_NONLINEAR_SPRING to "非线性弹簧",
+            ANIM_CURVE_NONLINEAR_SMOOTH to "非线性缓出",
+            ANIM_CURVE_LINEAR to "线性匀速"
+        )
 
         const val ICON_APP = "app_icon"
         const val ICON_NOTIF = "notif"

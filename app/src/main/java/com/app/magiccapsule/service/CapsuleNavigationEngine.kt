@@ -27,7 +27,11 @@ import android.location.LocationManager
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.os.Bundle
+import android.media.AudioAttributes
+import android.media.AudioFocusRequest
+import android.media.AudioManager
 import android.speech.tts.TextToSpeech
+import android.speech.tts.UtteranceProgressListener
 import android.os.CancellationSignal
 import android.os.Handler
 import android.os.Looper
@@ -244,6 +248,18 @@ object CapsuleNavigationEngine {
     @Volatile private var navTts: TextToSpeech? = null
     @Volatile private var navTtsReady: Boolean = false
     @Volatile private var lastTtsSpeakElapsedMs: Long = 0L
+    @Volatile private var activeTtsFocusRequest: AudioFocusRequest? = null
+    @Volatile private var activeTtsUtteranceId: String = ""
+    private const val TTS_FOCUS_SAFETY_TIMEOUT_MS = 12_000L
+    private val navTtsAudioAttrs: AudioAttributes by lazy {
+        AudioAttributes.Builder()
+            .setUsage(AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE)
+            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+            .build()
+    }
+    private val ttsFocusTimeoutRunnable = Runnable {
+        appContext?.let { releaseTtsAudioFocus(it, "超时自动恢复") }
+    }
     private const val OFF_ROUTE_THRESHOLD_METERS = 45
     private const val OFF_ROUTE_CONSECUTIVE_FIXES = 3
     private const val TTS_OFF_ROUTE_COOLDOWN_MS = 15_000L
@@ -280,21 +296,46 @@ object CapsuleNavigationEngine {
         val now = SystemClock.elapsedRealtime()
         if (now - lastTtsSpeakElapsedMs < cooldownMs) return
         lastTtsSpeakElapsedMs = now
+        val appCtx = ctx.applicationContext
+        val uttId = "nav_prompt_$now"
         mainHandler.post {
             runCatching {
                 val existing = navTts
                 if (existing != null && navTtsReady) {
-                    existing.speak(message, TextToSpeech.QUEUE_FLUSH, null, "nav_prompt_$now")
+                    acquireTtsAudioFocus(appCtx, uttId)
+                    existing.speak(message, TextToSpeech.QUEUE_FLUSH, null, uttId)
                     return@runCatching
                 }
                 if (existing == null) {
                     var created: TextToSpeech? = null
-                    created = TextToSpeech(ctx.applicationContext) { status ->
+                    created = TextToSpeech(appCtx) { status ->
                         if (status == TextToSpeech.SUCCESS) {
                             navTtsReady = true
                             runCatching {
                                 created?.language = Locale.SIMPLIFIED_CHINESE
-                                created?.speak(message, TextToSpeech.QUEUE_FLUSH, null, "nav_prompt_init")
+                                created?.setAudioAttributes(navTtsAudioAttrs)
+                                created?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                                    override fun onStart(utteranceId: String?) = Unit
+                                    override fun onDone(utteranceId: String?) {
+                                        if (utteranceId == null || utteranceId == activeTtsUtteranceId) {
+                                            mainHandler.post { releaseTtsAudioFocus(appCtx, "播报完成") }
+                                        }
+                                    }
+                                    @Deprecated("Deprecated in Java")
+                                    override fun onError(utteranceId: String?) {
+                                        mainHandler.post { releaseTtsAudioFocus(appCtx, "播报错误") }
+                                    }
+                                    override fun onError(utteranceId: String?, errorCode: Int) {
+                                        mainHandler.post { releaseTtsAudioFocus(appCtx, "播报错误($errorCode)") }
+                                    }
+                                    override fun onStop(utteranceId: String?, interrupted: Boolean) {
+                                        if (!interrupted) {
+                                            mainHandler.post { releaseTtsAudioFocus(appCtx, "播报停止") }
+                                        }
+                                    }
+                                })
+                                acquireTtsAudioFocus(appCtx, uttId)
+                                created?.speak(message, TextToSpeech.QUEUE_FLUSH, null, uttId)
                             }
                         }
                     }
@@ -304,7 +345,55 @@ object CapsuleNavigationEngine {
         }
     }
 
+    /**
+     * TTS 播报前申请音频焦点：
+     * - duck：AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK（自动压低音乐音量，播完平滑恢复）
+     * - pause：AUDIOFOCUS_GAIN_TRANSIENT（通知媒体播放器暂停，播完自动恢复续播）
+     * - mix：混音不申请焦点
+     */
+    private fun acquireTtsAudioFocus(ctx: Context, utteranceId: String) {
+        val mode = runCatching { CapsulePrefs(ctx).load().navTtsAudioMode }
+            .getOrDefault(CapsuleConfig.TTS_AUDIO_DUCK)
+        activeTtsUtteranceId = utteranceId
+        if (mode == CapsuleConfig.TTS_AUDIO_MIX) return
+        val am = ctx.getSystemService(AudioManager::class.java) ?: return
+        releaseTtsAudioFocus(ctx, "重入刷新")
+        activeTtsUtteranceId = utteranceId
+        val gainType = if (mode == CapsuleConfig.TTS_AUDIO_PAUSE) {
+            AudioManager.AUDIOFOCUS_GAIN_TRANSIENT
+        } else {
+            AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK
+        }
+        val req = AudioFocusRequest.Builder(gainType)
+            .setAudioAttributes(navTtsAudioAttrs)
+            .setAcceptsDelayedFocusGain(false)
+            .setWillPauseWhenDucked(mode == CapsuleConfig.TTS_AUDIO_PAUSE)
+            .setOnAudioFocusChangeListener { }
+            .build()
+        val res = runCatching { am.requestAudioFocus(req) }.getOrDefault(AudioManager.AUDIOFOCUS_REQUEST_FAILED)
+        if (res == AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
+            activeTtsFocusRequest = req
+            mainHandler.removeCallbacks(ttsFocusTimeoutRunnable)
+            mainHandler.postDelayed(ttsFocusTimeoutRunnable, TTS_FOCUS_SAFETY_TIMEOUT_MS)
+            AppLogger.d("Nav", "TTS 音频焦点已获取 mode=$mode utt=$utteranceId")
+        }
+    }
+
+    private fun releaseTtsAudioFocus(ctx: Context, reason: String) {
+        mainHandler.removeCallbacks(ttsFocusTimeoutRunnable)
+        val req = activeTtsFocusRequest ?: return
+        activeTtsFocusRequest = null
+        activeTtsUtteranceId = ""
+        runCatching {
+            ctx.getSystemService(AudioManager::class.java)?.abandonAudioFocusRequest(req)
+            AppLogger.d("Nav", "TTS 音频焦点已归还，媒体恢复正常 ($reason)")
+        }
+    }
+
     private fun shutdownNavTts() {
+        appContext?.let { ctx ->
+            mainHandler.post { releaseTtsAudioFocus(ctx, "导航停止") }
+        }
         val tts = navTts ?: return
         navTts = null
         navTtsReady = false

@@ -32,6 +32,7 @@ class MediaControlReceiver : BroadcastReceiver() {
         const val ACTION_STOP_NAVIGATION = "com.app.magiccapsule.broadcast.STOP_NAVIGATION"
         const val ACTION_SWITCH_NAV_ROUTE = "com.app.magiccapsule.broadcast.SWITCH_NAV_ROUTE"
         const val ACTION_NOOP_CONSUME = "com.app.magiccapsule.broadcast.NOOP_CONSUME"
+        const val ACTION_UNLOCK_PILL = "com.app.magiccapsule.broadcast.UNLOCK_PILL"
 
         const val EXTRA_NOTIF_KEY = "extra_notif_key"
         const val EXTRA_ACTION_TITLE = "extra_action_title"
@@ -143,6 +144,9 @@ class MediaControlReceiver : BroadcastReceiver() {
             }
             ACTION_SWITCH_NAV_ROUTE -> {
                 CapsuleNavigationEngine.switchToNextAlternativeRoute(context)
+            }
+            ACTION_UNLOCK_PILL -> {
+                UniversalBannerHost.setPillTouchLocked(context, locked = false)
             }
             ACTION_CAPSULE_STOP -> {
                 CapsuleNavigationEngine.stopNavigation(context, silent = true)

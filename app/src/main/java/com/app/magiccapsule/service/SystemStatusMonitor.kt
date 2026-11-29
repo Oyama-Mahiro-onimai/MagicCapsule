@@ -454,6 +454,7 @@ object SystemStatusMonitor {
                     val cm = appCtx.getSystemService(ConnectivityManager::class.java)
                     val nc = object : ConnectivityManager.NetworkCallback() {
                         override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+                            LrcNetworkRouteManager.onNetworkChanged(appCtx, reason = "net_caps_changed")
                             val label = resolveNetworkLabel(caps)
                             cachedNetLabel = label
                             cachedDownMbps = (caps.linkDownstreamBandwidthKbps / 1000).coerceAtLeast(0)
@@ -472,6 +473,7 @@ object SystemStatusMonitor {
                         }
 
                         override fun onLost(network: Network) {
+                            LrcNetworkRouteManager.onNetworkChanged(appCtx, reason = "net_lost")
                             cachedNetLabel = "离线"
                             cachedDownMbps = 0
                             if (lastNetAlertLabel.isNotBlank() && lastNetAlertLabel != "离线") {

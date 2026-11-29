@@ -214,7 +214,7 @@ object CapsulePublisher {
                     lastStatusSignature = statusSig
                     _lastCapsuleStatus.value = "$now 已刷新自定义胶囊"
                 }
-            } else if (!job.isPinned && (job.baseConfig.capsuleAutoDismiss || isSysEventPreempting())) {
+            } else if (!job.isPinned && ((!payload.isMedia && job.baseConfig.capsuleAutoDismiss) || isSysEventPreempting())) {
                 val isSysPreempt = payload.key == "sys_status_snapshot" && isSysEventPreempting()
                 val holdSec = if (isSysPreempt) {
                     job.baseConfig.capsuleHoldDurationSec.coerceIn(3, 8)

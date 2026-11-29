@@ -514,11 +514,11 @@ fun InteractiveColorBoard(
 
 @Composable
 fun LiveCardPreview(config: CapsuleConfig) {
-    val liveLyricEvent by LrcCapsuleLyricEngine.liveLyric.collectAsState()
     val accentColor = Color(CapsuleConfig.parseColorSafe(config.accentColorHex, 0xFF34D399.toInt()))
     val title = config.mainText.ifBlank { "主文案" }
-    val detail = liveLyricEvent.line.ifBlank { config.subText.ifBlank { "副文案" } }
+    val fallbackSub = config.subText.ifBlank { "副文案" }
 
+    // 状态隔离：根容器不再直接订阅 liveLyric，避免歌词刷新导致整个预览树重组
     Column(
         modifier = Modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -526,16 +526,33 @@ fun LiveCardPreview(config: CapsuleConfig) {
     ) {
         ElasticCapsulePill(
             title = title,
-            lyricOrSubText = detail,
+            lyricOrSubText = fallbackSub,
             accentColor = accentColor,
             lyricTextSizePx = config.capsuleLyricTextSizePx,
-            applyStatusBarPadding = false
+            applyStatusBarPadding = false,
+            observeLiveLyric = true,
+            draggable = true
         )
-        ElasticFloatingBanner(
+        ScopedLiveBannerPreview(
             config = config,
             title = title,
-            lyricOrDetail = detail,
-            applyStatusBarPadding = false
+            fallbackSub = fallbackSub
         )
     }
+}
+
+@Composable
+private fun ScopedLiveBannerPreview(
+    config: CapsuleConfig,
+    title: String,
+    fallbackSub: String
+) {
+    val liveLyricEvent by LrcCapsuleLyricEngine.liveLyric.collectAsState()
+    val detail = liveLyricEvent.line.ifBlank { fallbackSub }
+    ElasticFloatingBanner(
+        config = config,
+        title = title,
+        lyricOrDetail = detail,
+        applyStatusBarPadding = false
+    )
 }

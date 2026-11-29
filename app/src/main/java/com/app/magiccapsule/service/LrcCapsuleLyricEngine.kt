@@ -243,22 +243,8 @@ object LrcCapsuleLyricEngine {
         }
 
         val ctx = context.applicationContext
-        SoCThreadPools.monitorIoExecutor.execute {
-            if (fetchGen.get() != gen) return@execute
-            // 2a. 先查磁盘缓存
-            val diskLrc = readDiskCache(ctx, trackKey)
-            val rawLrc = if (!diskLrc.isNullOrBlank()) {
-                diskLrc
-            } else {
-                val fetched = fetchFromAllSources(cleanTitle, cleanArtist, durationMs)
-                if (!fetched.isNullOrBlank()) {
-                    writeDiskCache(ctx, trackKey, fetched)
-                }
-                fetched
-            }
-
-            if (fetchGen.get() != gen) return@execute
-            val parsed = if (!rawLrc.isNullOrBlank()) parseLrc(rawLrc) else emptyList()
+        fun deliverParsed(parsed: List<LrcLine>) {
+            if (fetchGen.get() != gen) return
             if (parsed.isNotEmpty()) {
                 memoryCache[trackKey] = parsed
                 activeLines = parsed
@@ -271,6 +257,28 @@ object LrcCapsuleLyricEngine {
             } else {
                 failedCache[trackKey] = System.currentTimeMillis()
                 AppLogger.d("Capsule", "LRC 未匹配到时间轴歌词 title=$cleanTitle artist=$cleanArtist")
+            }
+        }
+        SoCThreadPools.monitorIoExecutor.execute {
+            if (fetchGen.get() != gen) return@execute
+            // 2a. 先查本地磁盘缓存（毫秒级，不被慢网络阻塞）；忽略历史污染的单行占位词（lines < 2）
+            val diskLrc = readDiskCache(ctx, trackKey)
+            val diskParsed = if (!diskLrc.isNullOrBlank()) parseLrc(diskLrc) else emptyList()
+            if (diskParsed.size >= 2) {
+                deliverParsed(diskParsed)
+                return@execute
+            }
+            // 2b. 未命中多行缓存：交由独立 4 线程 lrcNetworkExecutor 拉取，绝不阻塞本地 IO 池
+            SoCThreadPools.lrcNetworkExecutor.execute {
+                if (fetchGen.get() != gen) return@execute
+                val fetched = fetchFromAllSources(ctx, cleanTitle, cleanArtist, durationMs)
+                if (fetchGen.get() != gen) return@execute
+                val parsed = if (!fetched.isNullOrBlank()) parseLrc(fetched) else emptyList()
+                // 仅写入 >= 2 行的真滚动歌词，杜绝单行占位词毒化 DiskCache
+                if (parsed.size >= 2 && !fetched.isNullOrBlank()) {
+                    writeDiskCache(ctx, trackKey, fetched)
+                }
+                deliverParsed(parsed)
             }
         }
     }
@@ -453,23 +461,35 @@ object LrcCapsuleLyricEngine {
      * 1. 酷狗词库 -> 2. 网易云音乐(华语/ACG/日语极强) -> 3. QQ音乐(腾讯版权曲库) -> 4. LRCLIB(欧美/日韩) -> 5. LrcApi 聚合兜底
      * 若原始歌名含 [官方MV]/(Live) 等杂项导致全未命中，自动清洗歌名后再二次兜底查询。
      */
-    private fun fetchFromAllSources(title: String, artist: String, durationMs: Long): String? {
+    private fun fetchFromAllSources(ctx: Context, title: String, artist: String, durationMs: Long): String? {
+        if (LrcNetworkRouteManager.isOffline()) return null
+        val order = LrcNetworkRouteManager.orderedSourcesForCapsule(ctx)
         fun tryCascade(t: String, a: String): String? {
-            val candidates = listOf(
-                "KuGou" to { fetchFromKuGou(t, a, durationMs) },
-                "NetEase" to { fetchFromNetEase(t, a, durationMs) },
-                "QQMusic" to { fetchFromQQMusic(t, a) },
-                "LRCLIB" to { fetchFromLrcLib(t, a, durationMs) },
-                "LrcApi" to { fetchFromLrcApi(t, a) }
+            val fetchers = mapOf<String, () -> String?>(
+                LrcNetworkRouteManager.SRC_KUGOU to { fetchFromKuGou(t, a, durationMs) },
+                LrcNetworkRouteManager.SRC_NETEASE to { fetchFromNetEase(t, a, durationMs) },
+                LrcNetworkRouteManager.SRC_QQMUSIC to { fetchFromQQMusic(t, a) },
+                LrcNetworkRouteManager.SRC_LRCLIB to { fetchFromLrcLib(t, a, durationMs) },
+                LrcNetworkRouteManager.SRC_LRCAPI to { fetchFromLrcApi(t, a) }
             )
-            for ((srcName, fetcher) in candidates) {
+            var singleLineFallback: Pair<String, String>? = null
+            for (srcName in order) {
+                val fetcher = fetchers[srcName] ?: continue
                 val raw = fetcher()
-                if (!raw.isNullOrBlank() && parseLrc(raw).isNotEmpty()) {
-                    AppLogger.i("Capsule", "LRC 命中来源=$srcName title=$t artist=$a")
-                    return raw
+                if (!raw.isNullOrBlank()) {
+                    val count = parseLrc(raw).size
+                    if (count >= 2) {
+                        AppLogger.i("Capsule", "LRC 命中来源=$srcName title=$t artist=$a lines=$count")
+                        return raw
+                    } else if (count == 1 && singleLineFallback == null) {
+                        singleLineFallback = srcName to raw
+                    }
                 }
             }
-            return null
+            return singleLineFallback?.let { (srcName, raw) ->
+                AppLogger.i("Capsule", "LRC 兜底单行来源=$srcName title=$t artist=$a")
+                raw
+            }
         }
 
         tryCascade(title, artist)?.let { return it }

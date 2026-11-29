@@ -30,11 +30,11 @@ import java.util.concurrent.atomic.AtomicLong
 object BannerLrcLyricEngine {
 
     private const val TAG = "Banner"
-    private const val MIN_BANNER_PUSH_INTERVAL_MS = 350L
+    private const val MIN_BANNER_PUSH_INTERVAL_MS = 120L
     private const val MAX_BANNER_IDLE_DELAY_MS = 10_000L
     private const val FAILED_COOLDOWN_MS = 180_000L
     private const val NATIVE_LYRIC_HOLD_MS = 8_000L
-    private const val HTTP_TIMEOUT_MS = 4_500
+    private const val HTTP_TIMEOUT_MS = 2_200
 
     data class BannerLyricEvent(
         val notifKey: String = "",
@@ -128,40 +128,53 @@ object BannerLrcLyricEngine {
         }
 
         val ctx = context.applicationContext
+        fun deliverBannerParsed(srcName: String, parsed: List<LrcCapsuleLyricEngine.LrcLine>) {
+            if (gen != fetchGen.get()) return
+            if (parsed.isNotEmpty()) {
+                memoryCache.put(trackKey, parsed)
+                failedCache.remove(trackKey)
+                activeLines = parsed
+                activeSourceName = srcName
+                AppLogger.i(TAG, "横幅独立 LRC 通道加载成功 src=$activeSourceName lines=${parsed.size} title=$cleanTitle")
+                mainHandler.post {
+                    if (gen == fetchGen.get()) {
+                        dispatchCurrentLineAndScheduleNext()
+                    }
+                }
+            } else {
+                failedCache[trackKey] = SystemClock.elapsedRealtime()
+                AppLogger.d(TAG, "横幅独立 LRC 通道未命中 title=$cleanTitle artist=$cleanArtist")
+            }
+        }
         SoCThreadPools.monitorIoExecutor.execute {
             runCatching {
                 val diskLrc = readDiskCache(ctx, trackKey)
-                val fetchedPair: Pair<String, String>? = if (!diskLrc.isNullOrBlank()) {
-                    "DiskCache" to diskLrc
-                } else {
-                    fetchFromBannerSources(cleanTitle, cleanArtist, durationMs)?.also { (_, raw) ->
-                        writeDiskCache(ctx, trackKey, raw)
-                    }
+                val diskParsed = if (!diskLrc.isNullOrBlank()) LrcCapsuleLyricEngine.parseLrc(diskLrc) else emptyList()
+                if (diskParsed.size >= 2) {
+                    deliverBannerParsed("DiskCache", diskParsed)
+                    return@execute
                 }
-                if (gen != fetchGen.get()) return@execute
-
-                val parsed = if (fetchedPair != null) {
-                    LrcCapsuleLyricEngine.parseLrc(fetchedPair.second)
-                } else {
-                    emptyList()
-                }
-                if (parsed.isNotEmpty()) {
-                    memoryCache.put(trackKey, parsed)
-                    failedCache.remove(trackKey)
-                    activeLines = parsed
-                    activeSourceName = fetchedPair?.first.orEmpty()
-                    AppLogger.i(TAG, "横幅独立 LRC 通道加载成功 src=$activeSourceName lines=${parsed.size} title=$cleanTitle")
-                    mainHandler.post {
-                        if (gen == fetchGen.get()) {
-                            dispatchCurrentLineAndScheduleNext()
+                // 网络拉取转交独立 4 线程 lrcNetworkExecutor，避免慢请求阻塞 DiskCache 毫秒级命中
+                SoCThreadPools.lrcNetworkExecutor.execute {
+                    runCatching {
+                        if (gen != fetchGen.get()) return@execute
+                        val fetchedPair = fetchFromBannerSources(ctx, cleanTitle, cleanArtist, durationMs)
+                        if (gen != fetchGen.get()) return@execute
+                        val parsed = if (fetchedPair != null) {
+                            LrcCapsuleLyricEngine.parseLrc(fetchedPair.second)
+                        } else {
+                            emptyList()
                         }
+                        if (parsed.size >= 2 && fetchedPair != null) {
+                            writeDiskCache(ctx, trackKey, fetchedPair.second)
+                        }
+                        deliverBannerParsed(fetchedPair?.first.orEmpty(), parsed)
+                    }.onFailure { e ->
+                        AppLogger.w(TAG, "横幅独立 LRC 通道拉取异常：${e.message}")
                     }
-                } else {
-                    failedCache[trackKey] = SystemClock.elapsedRealtime()
-                    AppLogger.d(TAG, "横幅独立 LRC 通道未命中 title=$cleanTitle artist=$cleanArtist")
                 }
             }.onFailure { e ->
-                AppLogger.w(TAG, "横幅独立 LRC 通道拉取异常：${e.message}")
+                AppLogger.w(TAG, "横幅独立 LRC 缓存读取异常：${e.message}")
             }
         }
     }
@@ -227,7 +240,7 @@ object BannerLrcLyricEngine {
         var ans = -1
         while (lo <= hi) {
             val mid = (lo + hi) ushr 1
-            if (lines[mid].timeMs <= posMs + 150L) {
+            if (lines[mid].timeMs <= posMs + 250L) {
                 ans = mid
                 lo = mid + 1
             } else {
@@ -241,22 +254,32 @@ object BannerLrcLyricEngine {
      * 横幅专属联网 LRC 级联源（与胶囊 KuGou 优先渠道错开，避免同源限流并提升横幅多行可读性）：
      * 1. LRCLIB -> 2. 网易云音乐 -> 3. QQ音乐 -> 4. LrcApi -> 5. 酷狗词库兜底
      */
-    private fun fetchFromBannerSources(title: String, artist: String, durationMs: Long): Pair<String, String>? {
+    private fun fetchFromBannerSources(ctx: Context, title: String, artist: String, durationMs: Long): Pair<String, String>? {
+        if (LrcNetworkRouteManager.isOffline()) return null
+        val order = LrcNetworkRouteManager.orderedSourcesForBanner(ctx)
         fun tryCascade(t: String, a: String): Pair<String, String>? {
-            val candidates = listOf(
-                "Banner-LRCLIB" to { fetchFromLrcLib(t, a, durationMs) },
-                "Banner-NetEase" to { fetchFromNetEase(t, a, durationMs) },
-                "Banner-QQMusic" to { fetchFromQQMusic(t, a) },
-                "Banner-LrcApi" to { fetchFromLrcApi(t, a) },
-                "Banner-KuGou" to { fetchFromKuGou(t, a, durationMs) }
+            val fetchers = mapOf<String, () -> String?>(
+                LrcNetworkRouteManager.SRC_NETEASE to { fetchFromNetEase(t, a, durationMs) },
+                LrcNetworkRouteManager.SRC_QQMUSIC to { fetchFromQQMusic(t, a) },
+                LrcNetworkRouteManager.SRC_KUGOU to { fetchFromKuGou(t, a, durationMs) },
+                LrcNetworkRouteManager.SRC_LRCAPI to { fetchFromLrcApi(t, a) },
+                LrcNetworkRouteManager.SRC_LRCLIB to { fetchFromLrcLib(t, a, durationMs) }
             )
-            for ((srcName, fetcher) in candidates) {
+            var singleLineFallback: Pair<String, String>? = null
+            for (rawName in order) {
+                val fetcher = fetchers[rawName] ?: continue
+                val srcName = "Banner-$rawName"
                 val raw = fetcher()
-                if (!raw.isNullOrBlank() && LrcCapsuleLyricEngine.parseLrc(raw).isNotEmpty()) {
-                    return srcName to raw
+                if (!raw.isNullOrBlank()) {
+                    val count = LrcCapsuleLyricEngine.parseLrc(raw).size
+                    if (count >= 2) {
+                        return srcName to raw
+                    } else if (count == 1 && singleLineFallback == null) {
+                        singleLineFallback = srcName to raw
+                    }
                 }
             }
-            return null
+            return singleLineFallback
         }
 
         tryCascade(title, artist)?.let { return it }

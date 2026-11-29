@@ -80,6 +80,11 @@ class CapsuleNotificationListener : NotificationListenerService() {
         private var autoMediaKey: String? = null
         @Volatile
         private var autoMediaPackage: String? = null
+        @Volatile private var lastPrimaryMediaSwitchElapsedMs: Long = 0L
+        @Volatile private var pendingMediaSwitchCandidatePkg: String? = null
+        @Volatile private var pendingMediaSwitchFirstSeenMs: Long = 0L
+        private var pendingMediaSwitchRecheckTask: Runnable? = null
+        private const val DUAL_SOURCE_SWITCH_DEBOUNCE_MS = 300L
         private var activeSessionsListener: MediaSessionManager.OnActiveSessionsChangedListener? = null
         // 监听所有活跃 MediaSession 的播放状态变更（修复切回酷狗等已有会话时 onActiveSessionsChanged 不回调的问题）
         private val watchedSessionCallbacks = ConcurrentHashMap<MediaSession.Token, Pair<MediaController, MediaController.Callback>>()
@@ -101,7 +106,7 @@ class CapsuleNotificationListener : NotificationListenerService() {
         private var pendingMetadataCommitTask: Runnable? = null
         @Volatile
         private var lastCommittedTrackIdentity: String = ""
-        private const val METADATA_DEBOUNCE_MS = 150L
+        private const val METADATA_DEBOUNCE_MS = 40L
 
         private fun extractMetadataTrackIdentity(pkg: String, metadata: MediaMetadata?): String {
             if (metadata == null) return ""
@@ -232,6 +237,7 @@ class CapsuleNotificationListener : NotificationListenerService() {
 
         @Volatile
         private var lastPushedIconHash: Int = 0
+        private val recentLoggedMsgByKey = ConcurrentHashMap<String, Pair<String, Long>>()
 
         @Volatile
         private var pinnedMediaController: MediaController? = null
@@ -261,6 +267,7 @@ class CapsuleNotificationListener : NotificationListenerService() {
         private var pendingResyncTask1: Runnable? = null
         private var pendingResyncTask2: Runnable? = null
         @Volatile private var optimisticSeekPosMs: Long = -1L
+        @Volatile private var optimisticSeekPkg: String? = null
         @Volatile private var optimisticSeekElapsedMs: Long = 0L
 
         fun stopMediaProgressTicker() {
@@ -318,7 +325,17 @@ class CapsuleNotificationListener : NotificationListenerService() {
             AppLogger.i("Capsule", "已清理自动媒体拦截状态与歌词/进度回调")
         }
 
-        private fun resolveLiveMediaController(context: Context): MediaController? {
+        private fun resolveLiveMediaController(context: Context, targetPackage: String? = null): MediaController? {
+            val explicitPkg = targetPackage?.takeIf { it.isNotBlank() }
+            if (explicitPkg != null) {
+                pinnedMediaController?.takeIf { it.packageName == explicitPkg }?.let { return it }
+                return runCatching {
+                    val msm = context.getSystemService(MediaSessionManager::class.java) ?: return null
+                    val cn = ComponentName(context, CapsuleNotificationListener::class.java)
+                    val sessions = msm.getActiveSessions(cn)
+                    sessions.firstOrNull { it.packageName == explicitPkg }
+                }.getOrNull()
+            }
             pinnedMediaController?.let { return it }
             val targetPkg = _pinnedPackage.value ?: _activeSourcePackage.value
             return runCatching {
@@ -429,8 +446,8 @@ class CapsuleNotificationListener : NotificationListenerService() {
             return false
         }
 
-        fun dispatchPinnedMediaCommand(context: Context, action: String): Boolean {
-            val ctrl = resolveLiveMediaController(context) ?: return false
+        fun dispatchPinnedMediaCommand(context: Context, action: String, targetPackage: String? = null): Boolean {
+            val ctrl = resolveLiveMediaController(context, targetPackage) ?: return false
             return runCatching {
                 when (action) {
                     CapsuleKeepAliveService.ACTION_MEDIA_PREV -> {
@@ -467,29 +484,37 @@ class CapsuleNotificationListener : NotificationListenerService() {
                         val canSeek = (acts and PlaybackState.ACTION_SEEK_TO) != 0L
                         val canRew = (acts and PlaybackState.ACTION_REWIND) != 0L
                         if (!canSeek && !canRew) {
-                            AppLogger.w("Capsule", "该应用不支持快退(actions=$acts, pkg=${ctrl.packageName})，已忽略以防读秒卡死")
+                            AppLogger.w("Capsule", "MediaSession 未声明快退(actions=$acts, pkg=${ctrl.packageName})，交由通知动作兜底")
                             return@runCatching false
                         }
                         val nowMs = SystemClock.elapsedRealtime()
-                        val curPos = if (optimisticSeekPosMs >= 0L && (nowMs - optimisticSeekElapsedMs) < 1200L) {
+                        val rawBasePos = st?.position ?: -1L
+                        val useOptimistic = optimisticSeekPosMs >= 0L &&
+                            optimisticSeekPkg == ctrl.packageName &&
+                            (nowMs - optimisticSeekElapsedMs) < 1200L
+                        val curPos = if (useOptimistic) {
                             optimisticSeekPosMs
                         } else {
-                            val basePos = st?.position?.coerceAtLeast(0L) ?: 0L
+                            val basePos = rawBasePos.coerceAtLeast(0L)
                             val elapsed = if (st?.state == PlaybackState.STATE_PLAYING && st.lastPositionUpdateTime > 0L) {
                                 val spd = if (st.playbackSpeed > 0f) st.playbackSpeed else 1f
                                 ((nowMs - st.lastPositionUpdateTime) * spd).toLong().coerceAtLeast(0L)
                             } else 0L
                             basePos + elapsed
                         }
-                        if (canSeek) {
+                        val isCurrentPrimaryPkg = ctrl.packageName == (_pinnedPackage.value ?: autoMediaPackage)
+                        if (canSeek && (rawBasePos >= 0L || useOptimistic || !canRew)) {
                             val target = (curPos - 10_000L).coerceAtLeast(0L)
                             optimisticSeekPosMs = target
+                            optimisticSeekPkg = ctrl.packageName
                             optimisticSeekElapsedMs = nowMs
                             ctrl.transportControls.seekTo(target)
-                            MediaProgressSyncEngine.applyOptimisticSeek(target)
-                            val activeKey = _pinnedKey.value ?: autoMediaKey ?: _activeSourceKey.value
-                            if (activeKey != null) {
-                                instance?.syncPinnedMediaProgress(ctrl, activeKey, pollController = false, forcePush = true)
+                            if (isCurrentPrimaryPkg) {
+                                MediaProgressSyncEngine.applyOptimisticSeek(target)
+                                val activeKey = _pinnedKey.value ?: autoMediaKey ?: _activeSourceKey.value
+                                if (activeKey != null) {
+                                    instance?.syncPinnedMediaProgress(ctrl, activeKey, pollController = false, forcePush = true)
+                                }
                             }
                             AppLogger.i("Capsule", "媒体控制：快退 10s (${curPos}ms -> ${target}ms, pkg=${ctrl.packageName})")
                         } else {
@@ -503,30 +528,38 @@ class CapsuleNotificationListener : NotificationListenerService() {
                         val canSeek = (acts and PlaybackState.ACTION_SEEK_TO) != 0L
                         val canFf = (acts and PlaybackState.ACTION_FAST_FORWARD) != 0L
                         if (!canSeek && !canFf) {
-                            AppLogger.w("Capsule", "该应用不支持快进(actions=$acts, pkg=${ctrl.packageName})，已忽略以防读秒卡死")
+                            AppLogger.w("Capsule", "MediaSession 未声明快进(actions=$acts, pkg=${ctrl.packageName})，交由通知动作兜底")
                             return@runCatching false
                         }
                         val dur = ctrl.metadata?.getLong(MediaMetadata.METADATA_KEY_DURATION)?.coerceAtLeast(0L) ?: 0L
                         val nowMs = SystemClock.elapsedRealtime()
-                        val curPos = if (optimisticSeekPosMs >= 0L && (nowMs - optimisticSeekElapsedMs) < 1200L) {
+                        val rawBasePos = st?.position ?: -1L
+                        val useOptimistic = optimisticSeekPosMs >= 0L &&
+                            optimisticSeekPkg == ctrl.packageName &&
+                            (nowMs - optimisticSeekElapsedMs) < 1200L
+                        val curPos = if (useOptimistic) {
                             optimisticSeekPosMs
                         } else {
-                            val basePos = st?.position?.coerceAtLeast(0L) ?: 0L
+                            val basePos = rawBasePos.coerceAtLeast(0L)
                             val elapsed = if (st?.state == PlaybackState.STATE_PLAYING && st.lastPositionUpdateTime > 0L) {
                                 val spd = if (st.playbackSpeed > 0f) st.playbackSpeed else 1f
                                 ((nowMs - st.lastPositionUpdateTime) * spd).toLong().coerceAtLeast(0L)
                             } else 0L
                             basePos + elapsed
                         }
-                        if (canSeek) {
+                        val isCurrentPrimaryPkg = ctrl.packageName == (_pinnedPackage.value ?: autoMediaPackage)
+                        if (canSeek && (rawBasePos >= 0L || useOptimistic || !canFf)) {
                             val target = if (dur > 0L) (curPos + 10_000L).coerceAtMost(dur) else (curPos + 10_000L)
                             optimisticSeekPosMs = target
+                            optimisticSeekPkg = ctrl.packageName
                             optimisticSeekElapsedMs = nowMs
                             ctrl.transportControls.seekTo(target)
-                            MediaProgressSyncEngine.applyOptimisticSeek(target)
-                            val activeKey = _pinnedKey.value ?: autoMediaKey ?: _activeSourceKey.value
-                            if (activeKey != null) {
-                                instance?.syncPinnedMediaProgress(ctrl, activeKey, pollController = false, forcePush = true)
+                            if (isCurrentPrimaryPkg) {
+                                MediaProgressSyncEngine.applyOptimisticSeek(target)
+                                val activeKey = _pinnedKey.value ?: autoMediaKey ?: _activeSourceKey.value
+                                if (activeKey != null) {
+                                    instance?.syncPinnedMediaProgress(ctrl, activeKey, pollController = false, forcePush = true)
+                                }
                             }
                             AppLogger.i("Capsule", "媒体控制：快进 10s (${curPos}ms -> ${target}ms, pkg=${ctrl.packageName})")
                         } else {
@@ -1229,6 +1262,31 @@ class CapsuleNotificationListener : NotificationListenerService() {
 
         val item = toCaptured(sbn) ?: return
         val prefs = CapsulePrefs(this).load()
+        // 本地通知消息内容记录（仅记录非常驻普通消息，支持查看好基友撤回前的原文）
+        if (prefs.recordNotificationContentInLog && !item.isOngoing) {
+            val cleanTitle = item.title.replace('\n', ' ').trim()
+            val cleanText = item.text.replace('\n', ' ').trim()
+            if (cleanTitle.isNotBlank() || cleanText.isNotBlank()) {
+                val msgSig = "$cleanTitle|$cleanText"
+                val nowElapsed = SystemClock.elapsedRealtime()
+                val prev = recentLoggedMsgByKey[item.key]
+                val isDup = prev != null && prev.first == msgSig && (nowElapsed - prev.second) < 3000L
+                if (!isDup) {
+                    if (recentLoggedMsgByKey.size > 120) recentLoggedMsgByKey.clear()
+                    recentLoggedMsgByKey[item.key] = msgSig to nowElapsed
+                    val isRecallNotice = cleanText.contains("撤回了一条消息") ||
+                        cleanText.contains("撤回了一条") ||
+                        cleanText.contains("recalled a message", ignoreCase = true)
+                    val prefix = if (isRecallNotice) "[${item.appName}·撤回提醒]" else "[${item.appName}]"
+                    val body = when {
+                        cleanTitle.isNotBlank() && cleanText.isNotBlank() -> "$cleanTitle：$cleanText"
+                        cleanText.isNotBlank() -> cleanText
+                        else -> cleanTitle
+                    }
+                    AppLogger.i("NotifMsg", "$prefix $body")
+                }
+            }
+        }
         val isWhitelisted = item.packageName in prefs.autoWhitelistPackages
         val sig = "${item.packageName}|${item.key}|${item.title}|${item.text}"
 
@@ -1697,7 +1755,8 @@ class CapsuleNotificationListener : NotificationListenerService() {
                         metaTitleNow == LrcCapsuleLyricEngine.liveLyric.value.line ||
                             metaTitleNow == existingBase?.liveLyricLine
                         )
-                    val isBtLyricNow = sameDurationNow &&
+                    val isMusicForBt1 = existingBase?.mediaContentType != MediaContentType.VIDEO
+                    val isBtLyricNow = isMusicForBt1 && sameDurationNow &&
                         metaTitleNow.isNotBlank() &&
                         !existingBase?.title.isNullOrBlank() &&
                         metaTitleNow != existingBase?.title &&
@@ -1837,6 +1896,7 @@ class CapsuleNotificationListener : NotificationListenerService() {
                                 val prefsNow = CapsulePrefs(this@CapsuleNotificationListener).load()
                                 AppLogger.i("Capsule", "MediaSession 元数据防抖同步 changed=$trackChanged gen=$activeGen title=$updatedTitle dur=${snap.durationMs}ms pos=${snap.positionMs}ms playing=${snap.isActivelyPlaying}")
                                 pushToCapsule(updatedPayload, prefs = prefsNow, isPinned = true)
+                                dispatchOverlayBanner(updatedPayload, prefsNow, collapsibleToPill = true)
                                 if (trackChanged) {
                                     startMediaProgressTicker(ctrl, notifKey, pollInitial = false)
                                     scheduleImmediateMediaResync()
@@ -1897,7 +1957,25 @@ class CapsuleNotificationListener : NotificationListenerService() {
         val meta = runCatching { ctrl.metadata }.getOrNull()
         val ps = explicitState ?: runCatching { ctrl.playbackState }.getOrNull()
         val rawDur = meta?.getLong(MediaMetadata.METADATA_KEY_DURATION)?.coerceAtLeast(0L) ?: 0L
-        val durHint = if (rawDur > 0L) rawDur else fallbackDur.coerceAtLeast(0L)
+        val metaTitle = (meta?.getString(MediaMetadata.METADATA_KEY_TITLE)
+            ?: meta?.getString(MediaMetadata.METADATA_KEY_DISPLAY_TITLE)).orEmpty().trim()
+        val prevPayloadForDur = autoMediaKey?.let { NotificationIconStore.getPayload(it) }
+        val preservedDur = if (rawDur <= 0L && fallbackDur <= 0L) {
+            val sameTitle = prevPayloadForDur != null &&
+                prevPayloadForDur.packageName == ctrl.packageName &&
+                (metaTitle.isBlank() || prevPayloadForDur.title.trim() == metaTitle)
+            when {
+                sameTitle && prevPayloadForDur!!.mediaDurationMs > 0L -> prevPayloadForDur.mediaDurationMs
+                MediaProgressSyncEngine.currentDurationMs() > 0L && prevPayloadForDur?.packageName == ctrl.packageName ->
+                    MediaProgressSyncEngine.currentDurationMs()
+                else -> 0L
+            }
+        } else 0L
+        val durHint = when {
+            rawDur > 0L -> rawDur
+            fallbackDur > 0L -> fallbackDur
+            else -> preservedDur
+        }
         val snap = MediaProgressSyncEngine.applySystemPlaybackState(
             ps = ps,
             durationHintMs = durHint,
@@ -2184,6 +2262,13 @@ class CapsuleNotificationListener : NotificationListenerService() {
             if (CapsuleOverlayAccessibilityService.isBannerVisible()) {
                 CapsuleOverlayAccessibilityService.dismissBanner()
             }
+            val isImportantBanner = !payload.isMedia && prefs.pinImportantBannerToPill && (
+                payload.isCall ||
+                    payload.packageName in prefs.autoWhitelistPackages ||
+                    payload.actions.isNotEmpty() ||
+                    Regex("验证码|取件码|撤回|电量低|警报|警告|快递|外卖|到达|订单|来电|未接").containsMatchIn("${payload.title} ${payload.text}")
+                )
+            val effectiveCollapsibleToPill = collapsibleToPill || isImportantBanner
             UniversalBannerHost.showBanner(
                 context = this,
                 appName = payload.appName,
@@ -2196,7 +2281,7 @@ class CapsuleNotificationListener : NotificationListenerService() {
                 config = prefs,
                 notificationKey = payload.key,
                 isPersistent = payload.isCall,
-                collapsibleToPill = collapsibleToPill,
+                collapsibleToPill = effectiveCollapsibleToPill,
                 isMedia = payload.isMedia,
                 mediaDurationMs = payload.mediaDurationMs,
                 mediaPositionMs = payload.mediaPositionMs,
@@ -2285,6 +2370,9 @@ class CapsuleNotificationListener : NotificationListenerService() {
                 override fun onPlaybackStateChanged(state: PlaybackState?) {
                     AppLogger.d("Notif", "会话状态变化 pkg=${ctrl.packageName} state=${state?.state} pos=${state?.position}")
                     if (state?.state == PlaybackState.STATE_PLAYING) {
+                        // 切歌从缓冲(state=6)/暂停(state=2)切回播放(state=3)瞬间：立刻重对齐双通道歌词时间轴并同步播放态
+                        LrcCapsuleLyricEngine.resyncTimeline()
+                        BannerLrcLyricEngine.resyncTimeline()
                         worker.execute {
                             runCatching {
                                 val msm = getSystemService(MediaSessionManager::class.java) ?: return@runCatching
@@ -2338,6 +2426,36 @@ class CapsuleNotificationListener : NotificationListenerService() {
                             return@runCatching
                         }
                     }
+                    // 销毁前二次检查：
+                    // 1) 若未开启「暂停自动收回」，且原媒体包的 MediaSession 仍存活于暂停/缓冲态（仅通知被视频/音乐平台静默撤销），保留暂停态胶囊不销毁！
+                    // 2) 若此时还有另一路活跃播放中的媒体（例如刷完视频但音乐仍在后台播放），平滑移交焦点而不是销毁胶囊！
+                    val liveControllersNow = runCatching {
+                        val msm = getSystemService(MediaSessionManager::class.java)
+                        val cn = ComponentName(this@CapsuleNotificationListener, CapsuleNotificationListener::class.java)
+                        msm?.getActiveSessions(cn).orEmpty()
+                    }.getOrDefault(emptyList())
+                    val prefsAtDismiss = CapsulePrefs(this@CapsuleNotificationListener).load()
+                    if (!prefsAtDismiss.mediaCapsuleAutoHideOnPause && !targetPkg.isNullOrBlank()) {
+                        val stillPausedCtrl = liveControllersNow.firstOrNull { c ->
+                            val st = c.playbackState?.state ?: PlaybackState.STATE_NONE
+                            c.packageName == targetPkg &&
+                                st != PlaybackState.STATE_NONE &&
+                                st != PlaybackState.STATE_STOPPED &&
+                                !isZombieMediaController(c)
+                        }
+                        if (stillPausedCtrl != null) {
+                            AppLogger.i("Notif", "原媒体通知虽被平台撤销，但 MediaSession 仍存活(state=${stillPausedCtrl.playbackState?.state}, pkg=$targetPkg)，保留暂停态胶囊不销毁")
+                            return@execute
+                        }
+                    }
+                    val fallbackPlayingCtrl = choosePreferredMediaController(liveControllersNow)
+                    if (fallbackPlayingCtrl != null && fallbackPlayingCtrl.packageName != targetPkg) {
+                        AppLogger.i("Notif", "原媒体已停(pkg=$targetPkg)，检测到另一活跃媒体(pkg=${fallbackPlayingCtrl.packageName})，无缝移交焦点不销毁胶囊")
+                        autoMediaKey = null
+                        autoMediaPackage = null
+                        handleActiveMediaSessions(liveControllersNow)
+                        return@execute
+                    }
                     // 确认媒体已真正停止，执行销毁
                     AppLogger.i("Notif", "复核确认无媒体活动，销毁胶囊：$reason (pkg=$targetPkg)")
                     detachPinnedMediaObserver()
@@ -2384,15 +2502,73 @@ class CapsuleNotificationListener : NotificationListenerService() {
         }
         cancelPendingMediaDismiss()
 
+        // 双源媒体同步前置：即使主源（如哔哩哔哩）已由通知栏通道接管而提前返回，也要第一时间把控制中心手动播起的副源（音乐/视频）同步进双源双控槽！
+        val primaryBaseType = MediaRecorderInterceptor.detectMediaContentType(playingCtrl.packageName.orEmpty(), "", isRecorder = false)
+        val primaryResolvedType = resolveArbitratedMediaType(playingCtrl, primaryBaseType)
+        val secondaryCtrl = controllers.firstOrNull { c ->
+            if (c.packageName == playingCtrl.packageName) return@firstOrNull false
+            val st = c.playbackState?.state ?: PlaybackState.STATE_NONE
+            if (st == PlaybackState.STATE_NONE || st == PlaybackState.STATE_STOPPED) return@firstOrNull false
+            val secRaw = MediaRecorderInterceptor.buildPayloadFromMediaController(this, c) ?: return@firstOrNull false
+            val secType = resolveArbitratedMediaType(c, secRaw.mediaContentType)
+            secType != primaryResolvedType &&
+                (secType == MediaContentType.MUSIC || secType == MediaContentType.VIDEO)
+        }
+        if (secondaryCtrl != null) {
+            val secRaw = MediaRecorderInterceptor.buildPayloadFromMediaController(this, secondaryCtrl)
+            if (secRaw != null) {
+                val secType = resolveArbitratedMediaType(secondaryCtrl, secRaw.mediaContentType)
+                val secPayload = if (secType != secRaw.mediaContentType) secRaw.copy(mediaContentType = secType) else secRaw
+                UniversalBannerHost.updateSecondaryMediaSource(
+                    context = this,
+                    appName = secPayload.appName,
+                    packageName = secPayload.packageName,
+                    title = secPayload.title,
+                    text = secPayload.text,
+                    contentIntent = secPayload.contentIntent,
+                    iconBitmap = secPayload.iconBitmap,
+                    actions = secPayload.actions,
+                    config = prefs,
+                    notificationKey = secPayload.key,
+                    mediaDurationMs = secPayload.mediaDurationMs,
+                    mediaPositionMs = secPayload.mediaPositionMs,
+                    mediaPlaying = secPayload.mediaPlaying,
+                    mediaContentType = secPayload.mediaContentType,
+                    mediaSupportsSeek = secPayload.mediaSupportsSeek
+                )
+            }
+        } else {
+            UniversalBannerHost.clearSecondaryMediaSource(primaryResolvedType)
+        }
+
         if (autoMediaPackage == playingCtrl.packageName && autoMediaKey?.startsWith("media_session:") == false) {
             return
         }
 
         val rawPayload = MediaRecorderInterceptor.buildPayloadFromMediaController(this, playingCtrl) ?: return
         val arbitratedType = resolveArbitratedMediaType(playingCtrl, rawPayload.mediaContentType)
-        val payload = if (arbitratedType != rawPayload.mediaContentType) {
-            rawPayload.copy(mediaContentType = arbitratedType)
-        } else rawPayload
+        val prevCachedPayload = NotificationIconStore.getPayload(rawPayload.key)
+            ?: autoMediaKey?.let { NotificationIconStore.getPayload(it) }
+        val effectiveDurMs = if (rawPayload.mediaDurationMs > 0L) {
+            rawPayload.mediaDurationMs
+        } else if (prevCachedPayload != null &&
+            prevCachedPayload.packageName == rawPayload.packageName &&
+            prevCachedPayload.title.trim() == rawPayload.title.trim() &&
+            prevCachedPayload.mediaDurationMs > 0L
+        ) {
+            prevCachedPayload.mediaDurationMs
+        } else {
+            0L
+        }
+        val payload = rawPayload.copy(
+            mediaContentType = arbitratedType,
+            mediaDurationMs = effectiveDurMs
+        )
+        if (autoMediaPackage != payload.packageName) {
+            lastPrimaryMediaSwitchElapsedMs = SystemClock.elapsedRealtime()
+            pendingMediaSwitchCandidatePkg = null
+            pendingMediaSwitchFirstSeenMs = 0L
+        }
         autoMediaKey = payload.key
         autoMediaPackage = payload.packageName
         NotificationIconStore.putPayload(payload)
@@ -2550,7 +2726,8 @@ class CapsuleNotificationListener : NotificationListenerService() {
         return runCatching {
             val am = getSystemService(AudioManager::class.java) ?: return false
             am.activePlaybackConfigurations.any { cfg ->
-                cfg.audioAttributes?.contentType == AudioAttributes.CONTENT_TYPE_MOVIE
+                val activeFlag = com.app.magiccapsule.capsule.honor.HonorFrameworkExBridge.isAudioPlaybackConfigActive(cfg)
+                (activeFlag != false) && cfg.audioAttributes?.contentType == AudioAttributes.CONTENT_TYPE_MOVIE
             }
         }.getOrDefault(false)
     }
@@ -2618,6 +2795,13 @@ class CapsuleNotificationListener : NotificationListenerService() {
         val recentBc = (now - lastMediaBroadcastElapsedMs) <= 4000L && lastMediaBroadcastPlaying
         val movieAudioActive = hasActiveMovieAudioStream()
         val soundingPkgs = resolveActiveSoundingPackages()
+        val prefsChoose = CapsulePrefs(this).load()
+        val fgPkgNow = if (prefsChoose.autoSwitchDualMediaByForeground) {
+            ForegroundAppDetector.queryForegroundPackage(this)
+        } else null
+        val fgIsVideoApp = !fgPkgNow.isNullOrBlank() &&
+            MediaRecorderInterceptor.detectMediaContentType(fgPkgNow, "", isRecorder = false) == MediaContentType.VIDEO
+        val honorAudioFocusOwnerPkg = com.app.magiccapsule.capsule.honor.HonorFrameworkExBridge.getAudioFocusOwnerPackage()
 
         var bestCtrl = activeList[0]
         var bestScore = Int.MIN_VALUE
@@ -2647,10 +2831,63 @@ class CapsuleNotificationListener : NotificationListenerService() {
             if (resolvedType == MediaContentType.VIDEO && movieAudioActive && (dur > 0L || metaTitle.isNotBlank())) {
                 score += 30
             }
+            // 前台应用感知加权：前台为视频应用时优先视频；前台为音乐或非视频应用（如桌面/聊天）时优先音乐
+            if (!honorAudioFocusOwnerPkg.isNullOrBlank() && pkg == honorAudioFocusOwnerPkg) {
+                score += 95
+            }
+            if (!fgPkgNow.isNullOrBlank()) {
+                if (fgIsVideoApp) {
+                    if (pkg == fgPkgNow || resolvedType == MediaContentType.VIDEO) score += 120
+                } else {
+                    if (resolvedType == MediaContentType.MUSIC) score += 120
+                }
+            }
             if (score > bestScore) {
                 bestScore = score
                 bestCtrl = ctrl
             }
+        }
+        val curPkgNow = autoMediaPackage
+        val curPrimaryCtrl = if (curPkgNow != null) activeList.firstOrNull { it.packageName == curPkgNow } else null
+        if (curPrimaryCtrl != null && bestCtrl.packageName != curPkgNow) {
+            val curBaseType = MediaRecorderInterceptor.detectMediaContentType(curPkgNow.orEmpty(), "", isRecorder = false)
+            val curType = resolveArbitratedMediaType(curPrimaryCtrl, curBaseType)
+            val bestPkg = bestCtrl.packageName.orEmpty()
+            val bestBaseType = MediaRecorderInterceptor.detectMediaContentType(bestPkg, "", isRecorder = false)
+            val bestType = resolveArbitratedMediaType(bestCtrl, bestBaseType)
+            // 规则 1：音乐正在播放 + 视频未实际占用视频音频流/非发声焦点（退后台或瞬态回调）-> 锁定音乐源不被抢占
+            if (curType == MediaContentType.MUSIC && bestType == MediaContentType.VIDEO) {
+                val videoIsActuallySounding = movieAudioActive || bestPkg == honorAudioFocusOwnerPkg || (soundingPkgs.isNotEmpty() && bestPkg in soundingPkgs)
+                if (!videoIsActuallySounding) {
+                    pendingMediaSwitchCandidatePkg = null
+                    pendingMediaSwitchFirstSeenMs = 0L
+                    return curPrimaryCtrl
+                }
+            }
+            // 规则 2：双源切换 300ms 防抖，防止视频瞬态事件或切换抖动导致主源来回抢占闪烁
+            if (pendingMediaSwitchCandidatePkg != bestPkg) {
+                pendingMediaSwitchCandidatePkg = bestPkg
+                pendingMediaSwitchFirstSeenMs = now
+                pendingMediaSwitchRecheckTask?.let { mediaProgressHandler.removeCallbacks(it) }
+                val recheck = Runnable {
+                    pendingMediaSwitchRecheckTask = null
+                    worker.execute {
+                        runCatching {
+                            val msm = getSystemService(MediaSessionManager::class.java) ?: return@runCatching
+                            val cn = ComponentName(this@CapsuleNotificationListener, CapsuleNotificationListener::class.java)
+                            handleActiveMediaSessions(msm.getActiveSessions(cn))
+                        }
+                    }
+                }
+                pendingMediaSwitchRecheckTask = recheck
+                mediaProgressHandler.postDelayed(recheck, DUAL_SOURCE_SWITCH_DEBOUNCE_MS + 20L)
+                return curPrimaryCtrl
+            } else if ((now - pendingMediaSwitchFirstSeenMs) < DUAL_SOURCE_SWITCH_DEBOUNCE_MS) {
+                return curPrimaryCtrl
+            }
+        } else {
+            pendingMediaSwitchCandidatePkg = null
+            pendingMediaSwitchFirstSeenMs = 0L
         }
         return bestCtrl
     }
@@ -2700,8 +2937,27 @@ class CapsuleNotificationListener : NotificationListenerService() {
             }
             return true
         }
-        // 场景 B：当前正在播放媒体，而新来的另一个媒体通知处于暂停态 -> 暂停态绝不抢占正在播放的胶囊
+        // 场景 B：当前正在播放音乐，而新来的视频处于暂停/退后台无视频音频流态 -> 锁定音乐源，绝不被视频瞬态事件抢占
+        if (curPayload.mediaContentType == MediaContentType.MUSIC &&
+            curPayload.mediaPlaying &&
+            incomingType == MediaContentType.VIDEO
+        ) {
+            val soundingPkgs = resolveActiveSoundingPackages()
+            val honorFocusOwner = com.app.magiccapsule.capsule.honor.HonorFrameworkExBridge.getAudioFocusOwnerPackage()
+            val videoReallyPlayingForeground = incomingPlaying &&
+                (incomingPkg == honorFocusOwner || hasActiveMovieAudioStream() || (soundingPkgs.isNotEmpty() && incomingPkg in soundingPkgs))
+            if (!videoReallyPlayingForeground) {
+                return true
+            }
+        }
+        // 场景 C：当前正在播放媒体，而新来的另一个媒体通知处于暂停态 -> 暂停态绝不抢占正在播放的胶囊
         if (!incomingPlaying && curPayload.mediaPlaying) {
+            return true
+        }
+        // 场景 D：双源主切 300ms 防抖保护窗口内，拦截跨源瞬态抢占
+        if (curPayload.mediaPlaying &&
+            (SystemClock.elapsedRealtime() - lastPrimaryMediaSwitchElapsedMs) < DUAL_SOURCE_SWITCH_DEBOUNCE_MS
+        ) {
             return true
         }
         return false
@@ -2757,7 +3013,8 @@ class CapsuleNotificationListener : NotificationListenerService() {
                         metaTitleNow == LrcCapsuleLyricEngine.liveLyric.value.line ||
                             metaTitleNow == existingPayload?.liveLyricLine
                         )
-                    val isLyricInTitle = sameDuration &&
+                    val isMusicForBt2 = existingPayload?.mediaContentType != MediaContentType.VIDEO
+                    val isLyricInTitle = isMusicForBt2 && sameDuration &&
                         metaTitleNow.isNotBlank() &&
                         existingTitle.isNotBlank() &&
                         metaTitleNow != existingTitle &&
@@ -2863,32 +3120,59 @@ class CapsuleNotificationListener : NotificationListenerService() {
     override fun onNotificationRemoved(sbn: StatusBarNotification?) {
         super.onNotificationRemoved(sbn)
         if (sbn != null) {
-            suppressedKeys.remove(sbn.key)
-            NotificationIconStore.removePayload(sbn.key)
-            ConversationMessageParser.clearConversation(sbn.key)
-            CapsuleOverlayAccessibilityService.dismissBannerIfKey(sbn.key)
-            UniversalBannerHost.dismissIfKey(sbn.key)
             val cfgNow = CapsulePrefs(this).load()
-            val shouldReSuppress = cfgNow.enableOverlayBanner &&
-                cfgNow.suppressSystemHeadsUp &&
-                CapsuleOverlayAccessibilityService.connected.value
-            SystemHeadsUpController.resumeSuppressionAfterCall(this, sbn.key, shouldReSuppress)
+            val removedKind = MediaRecorderInterceptor.classify(sbn)
             val wasPinned = sbn.key == _pinnedKey.value &&
                 (_pinnedPackage.value == null || sbn.packageName == _pinnedPackage.value)
             val wasAutoMedia = sbn.key == autoMediaKey &&
                 (autoMediaPackage == null || sbn.packageName == autoMediaPackage)
             val wasActive = sbn.key == _activeSourceKey.value &&
                 sbn.packageName == _activeSourcePackage.value
+            val isMediaNotifRemoval = removedKind == MediaRecorderInterceptor.SpecialOngoingKind.MEDIA_PLAYBACK ||
+                wasAutoMedia
+
+            suppressedKeys.remove(sbn.key)
+            ConversationMessageParser.clearConversation(sbn.key)
+
+            val shouldReSuppress = cfgNow.enableOverlayBanner &&
+                cfgNow.suppressSystemHeadsUp &&
+                CapsuleOverlayAccessibilityService.connected.value
+            SystemHeadsUpController.resumeSuppressionAfterCall(this, sbn.key, shouldReSuppress)
+
+            // 防误杀暂停态媒体：部分视频/音乐平台暂停后会自行静默撤销通知栏卡片，但 MediaSession 仍存活；
+            // 此时绝不 0ms 瞬杀悬浮胶囊，而是检查 MediaSession 存活状态或走延迟复核！
+            if (isMediaNotifRemoval && (wasAutoMedia || wasActive || wasPinned)) {
+                val liveSessionStillAlive = !cfgNow.mediaCapsuleAutoHideOnPause && runCatching {
+                    val msm = getSystemService(MediaSessionManager::class.java)
+                    val cn = ComponentName(this, CapsuleNotificationListener::class.java)
+                    msm?.getActiveSessions(cn)?.any { c ->
+                        val st = c.playbackState?.state ?: PlaybackState.STATE_NONE
+                        c.packageName == sbn.packageName &&
+                            st != PlaybackState.STATE_NONE &&
+                            st != PlaybackState.STATE_STOPPED &&
+                            !isZombieMediaController(c)
+                    } == true
+                }.getOrDefault(false)
+                if (liveSessionStillAlive) {
+                    AppLogger.i("Notif", "媒体通知被平台静默撤销(pkg=${sbn.packageName})，但 MediaSession 仍存活，保留暂停态胶囊供随时续播")
+                    return
+                }
+                // MediaSession 已停止或开启了暂停自动收回：走 2500ms 防抖复核（不 0ms 瞬杀悬浮窗），避免切歌/切视频瞬间闪灭
+                NotificationIconStore.removePayload(sbn.key)
+                scheduleDelayedMediaDismiss("媒体通知已移除，自动收回胶囊", sbn.packageName, baseDelayMs = 2500L)
+                return
+            }
+
+            NotificationIconStore.removePayload(sbn.key)
+            CapsuleOverlayAccessibilityService.dismissBannerIfKey(sbn.key)
+            UniversalBannerHost.dismissIfKey(sbn.key)
             if (wasPinned) {
                 detachPinnedMediaObserver()
                 _pinnedKey.value = null
                 _pinnedPackage.value = null
             }
-            val removedKind = MediaRecorderInterceptor.classify(sbn)
-            val isMediaRemovalDebounce = !wasPinned && (wasAutoMedia || wasActive) &&
-                removedKind == MediaRecorderInterceptor.SpecialOngoingKind.MEDIA_PLAYBACK
+            val isMediaRemovalDebounce = false
             if (isMediaRemovalDebounce) {
-                // 音乐/视频切歌时播放器可能先移除旧通知再重发新通知，走防抖延迟复核，避免切歌瞬间闪退销毁
                 scheduleDelayedMediaDismiss("媒体通知已移除，自动收回胶囊", sbn.packageName, baseDelayMs = 2500L)
             } else {
                 if (wasAutoMedia) {

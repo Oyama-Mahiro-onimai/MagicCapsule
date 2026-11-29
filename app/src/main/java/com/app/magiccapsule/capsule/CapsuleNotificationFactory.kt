@@ -548,6 +548,7 @@ object CapsuleNotificationFactory {
             .setVisibility(Notification.VISIBILITY_PUBLIC)
             .setContentIntent(cardClickPi)
 
+
         val isAndroid16LiveUpdate = DeviceBrandRouter.currentEngine == DeviceBrandRouter.BrandEngine.ANDROID_LIVE_UPDATES
         if (isAndroid16LiveUpdate) {
             AndroidLiveUpdateBridge.configureBuilderForPromotedLiveUpdate(

@@ -24,12 +24,22 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import android.os.SystemClock
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.CompositingStrategy
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
@@ -46,6 +56,40 @@ import com.app.magiccapsule.service.LrcCapsuleLyricEngine
  * - 使用 animateContentSize() 根据当前歌词/文案长度平滑伸缩宽度
  * - 严格限制最大宽度 (186.dp) 与单行省略，避免极端长文本覆盖状态栏左右图标
  */
+/**
+ * 叶子级歌词 Text 节点（状态隔离）：
+ * 仅在此最内层 Composable 订阅 LrcCapsuleLyricEngine.liveLyric StateFlow，
+ * 歌词时间轴刷新时只触发当前 Text 节点重组，绝不引起外层胶囊 Surface 或拖拽容器重组。
+ */
+@Composable
+private fun IsolatedPillLyricText(
+    fallbackTitle: String,
+    fallbackSubText: String,
+    observeLiveLyric: Boolean,
+    isDragging: Boolean,
+    color: Color,
+    fontSizeSp: androidx.compose.ui.unit.TextUnit
+) {
+    val liveLine = if (observeLiveLyric && !isDragging) {
+        LrcCapsuleLyricEngine.liveLyric.collectAsState().value.line
+    } else {
+        ""
+    }
+    val displayText = remember(fallbackTitle, fallbackSubText, liveLine) {
+        val raw = liveLine.ifBlank { fallbackSubText }.ifBlank { fallbackTitle }
+        raw.replace('\n', ' ').replace('\r', ' ').replace(Regex("\\s+"), " ").trim()
+    }
+    Text(
+        text = displayText,
+        color = color,
+        fontSize = fontSizeSp,
+        fontWeight = FontWeight.SemiBold,
+        maxLines = 1,
+        softWrap = false,
+        overflow = TextOverflow.Ellipsis
+    )
+}
+
 @Composable
 fun ElasticCapsulePill(
     title: String,
@@ -55,19 +99,69 @@ fun ElasticCapsulePill(
     containerColor: Color = Color(0xEE11181C),
     contentColor: Color = Color.White,
     applyStatusBarPadding: Boolean = false,
+    observeLiveLyric: Boolean = false,
+    draggable: Boolean = false,
+    dragThrottleMs: Long = 10L,
     modifier: Modifier = Modifier,
     onClick: (() -> Unit)? = null
 ) {
-    val displayText = remember(title, lyricOrSubText) {
-        val raw = lyricOrSubText.ifBlank { title }
-        raw.replace('\n', ' ').replace('\r', ' ').replace(Regex("\\s+"), " ").trim()
-    }
     val density = LocalDensity.current
     val textSp = with(density) { lyricTextSizePx.coerceIn(16f, 56f).toSp() }
-    val baseModifier = if (applyStatusBarPadding) {
-        modifier.statusBarsPadding()
+    var dragOffset by remember { mutableStateOf(Offset.Zero) }
+    var isDragging by remember { mutableStateOf(false) }
+
+    val baseModifier = (if (applyStatusBarPadding) modifier.statusBarsPadding() else modifier)
+        // 启用 GPU 硬件图层：拖拽期间直接通过 graphicsLayer 在绘制阶段平移，零 requestLayout
+        .graphicsLayer {
+            translationX = dragOffset.x
+            translationY = dragOffset.y
+            compositingStrategy = if (isDragging) {
+                CompositingStrategy.Offscreen
+            } else {
+                CompositingStrategy.Auto
+            }
+        }
+        .let { m ->
+            if (!draggable) m else m.pointerInput(dragThrottleMs) {
+                var accum = Offset.Zero
+                var lastEmitMs = 0L
+                detectDragGestures(
+                    onDragStart = {
+                        isDragging = true
+                        accum = dragOffset
+                        lastEmitMs = 0L
+                    },
+                    onDragEnd = {
+                        dragOffset = accum
+                        isDragging = false
+                    },
+                    onDragCancel = {
+                        dragOffset = Offset.Zero
+                        isDragging = false
+                    },
+                    onDrag = { change, dragAmount ->
+                        change.consume()
+                        accum += dragAmount
+                        val now = SystemClock.elapsedRealtime()
+                        if (now - lastEmitMs >= dragThrottleMs) {
+                            lastEmitMs = now
+                            dragOffset = accum
+                        }
+                    }
+                )
+            }
+        }
+
+    // 拖拽期间冻结 animateContentSize 过渡动画，避免与拖拽抢占 CPU
+    val sizeAnimModifier = if (isDragging) {
+        Modifier
     } else {
-        modifier
+        Modifier.animateContentSize(
+            animationSpec = spring(
+                dampingRatio = Spring.DampingRatioNoBouncy,
+                stiffness = Spring.StiffnessMediumLow
+            )
+        )
     }
 
     Surface(
@@ -77,12 +171,7 @@ fun ElasticCapsulePill(
         modifier = baseModifier
             .widthIn(min = 88.dp)
             .border(1.dp, accentColor.copy(alpha = 0.35f), RoundedCornerShape(999.dp))
-            .animateContentSize(
-                animationSpec = spring(
-                    dampingRatio = Spring.DampingRatioNoBouncy,
-                    stiffness = Spring.StiffnessMediumLow
-                )
-            )
+            .then(sizeAnimModifier)
             .let { m -> if (onClick != null) m.clickable(onClick = onClick) else m }
     ) {
         Row(
@@ -104,14 +193,13 @@ fun ElasticCapsulePill(
                     modifier = Modifier.size(11.dp)
                 )
             }
-            Text(
-                text = displayText,
+            IsolatedPillLyricText(
+                fallbackTitle = title,
+                fallbackSubText = lyricOrSubText,
+                observeLiveLyric = observeLiveLyric,
+                isDragging = isDragging,
                 color = contentColor,
-                fontSize = textSp,
-                fontWeight = FontWeight.SemiBold,
-                maxLines = 1,
-                softWrap = false,
-                overflow = TextOverflow.Ellipsis
+                fontSizeSp = textSp
             )
         }
     }

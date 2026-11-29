@@ -2,6 +2,9 @@ package com.app.magiccapsule.service
 
 import android.app.ActivityOptions
 import android.app.AppOpsManager
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
@@ -23,9 +26,12 @@ import android.os.SystemClock
 import android.provider.Settings
 import android.text.TextUtils
 import android.util.TypedValue
+import android.view.Choreographer
 import android.view.Gravity
+import android.view.HapticFeedbackConstants
 import android.view.KeyEvent
 import android.view.MotionEvent
+import android.view.VelocityTracker
 import android.view.View
 import android.view.ViewConfiguration
 import android.view.ViewGroup
@@ -53,6 +59,8 @@ import java.util.Locale
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import kotlin.math.abs
+import kotlin.math.exp
+import kotlin.math.hypot
 
 /**
  * 全品牌通用悬浮横幅 / 迷你悬浮胶囊宿主（TYPE_APPLICATION_OVERLAY）：
@@ -111,7 +119,37 @@ object UniversalBannerHost {
     private var currentTrackToken: String = ""
     private var currentState: BannerState? = null
     private var isCollapsedPill: Boolean = false
+    private var isDotMode: Boolean = false
+    private var edgeDockSide: Int = 0 // -1=左边缘停靠, 0=悬浮圆点, +1=右边缘停靠
+    private var lastDotY: Int = -1
+    private var currentDotIconView: ImageView? = null
     private var currentDurationMs: Long = 4500L
+    // 记忆当前媒体会话的收起偏好：防止被「系统管家/哔哩哔哩」等普通临时通知顶替后，下一秒媒体刷新自动弹出大卡片
+    @Volatile private var mediaCollapsedPackage: String? = null
+    @Volatile private var mediaPreferCollapsedPill: Boolean = false
+    @Volatile private var mediaPreferDotMode: Boolean = false
+    @Volatile private var mediaPreferEdgeDockSide: Int = 0
+    // 双源独立媒体槽：分别记录最近活跃的音乐源与视频源，支持同屏双控与 0ms 切换
+    @Volatile private var cachedMusicMediaState: BannerState? = null
+    @Volatile private var cachedVideoMediaState: BannerState? = null
+    // 用户手动切换焦点锁：点击「切至音乐/切至视频」后锁定 18 秒，屏蔽另一路媒体的后台高频刷新反抢，杜绝反复横跳
+    @Volatile private var userPinnedMediaPackage: String? = null
+    @Volatile private var userPinnedMediaUntilElapsedMs: Long = 0L
+    private const val USER_PIN_MEDIA_LOCK_MS = 18_000L
+    @Volatile private var lastObservedFgPkg: String? = null
+    private const val FG_WATCH_INTERVAL_MS = 1200L
+    // 拖拽性能隔离：拖拽期间冻结歌词过渡/进度条动画，提升为硬件图层并节流 WindowManager 同步
+    @Volatile private var isUserDraggingOverlay: Boolean = false
+    @Volatile private var pendingLyricDuringDrag: Pair<String, String>? = null
+    private var pillDragLockedTextWidthPx: Int = 0
+    private var pillDragSavedMaxWidthPx: Int = Int.MAX_VALUE
+    private const val DRAG_IPC_THROTTLE_MS = 10L
+    private const val PILL_LONG_PRESS_LOCK_MS = 550L
+    private const val PILL_DOUBLE_TAP_WINDOW_MS = 250L
+    private const val NOTIFY_ID_PILL_LOCK = 10089
+    private const val CHANNEL_ID_PILL_LOCK = "magic_capsule_pill_lock_channel"
+    private var quickMenuView: View? = null
+    private val quickMenuAutoDismissRunnable = Runnable { dismissQuickMenu() }
 
     private var currentIconView: ImageView? = null
     private var currentTitleView: TextView? = null
@@ -133,6 +171,8 @@ object UniversalBannerHost {
     private data class InterruptedMediaCheckpoint(
         val state: BannerState,
         val wasCollapsedPill: Boolean,
+        val wasDotMode: Boolean = false,
+        val wasEdgeDockSide: Int = 0,
         val savedAtElapsedMs: Long
     )
     @Volatile
@@ -165,6 +205,75 @@ object UniversalBannerHost {
     }
 
     /**
+     * 双源前台应用感知切换器：
+     * - 仅在音乐源与视频源同时存在且亮屏时运行（单源或息屏自动停机，零额外耗电）
+     * - 前台切到视频应用 -> 自动切回视频源；前台切到音乐应用或桌面/聊天等非视频应用 -> 自动切回音乐源
+     * - 保持原有迷你胶囊/小圆点/展开态不变，绝不强行弹开大卡片，且尊重用户在同一前台下的手动切换
+     */
+    private val foregroundSwitchWatcher: Runnable = object : Runnable {
+        override fun run() {
+            val ctx = hostAppContext ?: return
+            val cur = currentState
+            val musicSt = cachedMusicMediaState
+            val videoSt = cachedVideoMediaState
+            if (currentView == null || cur == null || !cur.isMedia || musicSt == null || videoSt == null) {
+                return
+            }
+            if (!cur.config.autoSwitchDualMediaByForeground) {
+                mainHandler.postDelayed(this, 3000L)
+                return
+            }
+            val isScreenOn = runCatching {
+                ctx.getSystemService(PowerManager::class.java)?.isInteractive != false
+            }.getOrDefault(true)
+            if (!isScreenOn) {
+                mainHandler.postDelayed(this, 4000L)
+                return
+            }
+            if (!isUserDraggingOverlay && ForegroundAppDetector.hasUsageStatsPermission(ctx)) {
+                val fgPkg = ForegroundAppDetector.queryForegroundPackage(ctx)
+                if (!fgPkg.isNullOrBlank() && fgPkg != lastObservedFgPkg) {
+                    lastObservedFgPkg = fgPkg
+                    val isFgVideo = fgPkg == videoSt.packageName ||
+                        MediaRecorderInterceptor.detectMediaContentType(fgPkg, "", isRecorder = false) == MediaContentType.VIDEO
+                    val desiredState = if (isFgVideo) videoSt else musicSt
+                    if (cur.packageName != desiredState.packageName) {
+                        // 前台应用发生变化时，按规则自动切换主源并解除旧的手动锁
+                        userPinnedMediaPackage = desiredState.packageName
+                        userPinnedMediaUntilElapsedMs = SystemClock.elapsedRealtime() + 6_000L
+                        currentState = desiredState
+                        currentKey = desiredState.notificationKey
+                        syncMediaAnchor(
+                            desiredState.mediaPositionMs,
+                            desiredState.mediaDurationMs,
+                            desiredState.mediaPlaying,
+                            1f
+                        )
+                        when {
+                            isDotMode -> renderFloatingDot(ctx, desiredState, dockSide = edgeDockSide)
+                            isCollapsedPill -> renderCollapsedPill(ctx, desiredState)
+                            else -> renderExpandedBanner(ctx, desiredState)
+                        }
+                        if (desiredState.mediaContentType == MediaContentType.MUSIC) {
+                            LrcCapsuleLyricEngine.resyncTimeline()
+                            BannerLrcLyricEngine.resyncTimeline()
+                        }
+                        AppLogger.d("Banner", "前台应用感知切换双源 fg=$fgPkg -> ${desiredState.mediaContentType}(${desiredState.appName})")
+                    }
+                }
+            }
+            mainHandler.postDelayed(this, FG_WATCH_INTERVAL_MS)
+        }
+    }
+
+    private fun ensureForegroundSwitchWatcher() {
+        mainHandler.removeCallbacks(foregroundSwitchWatcher)
+        if (currentView != null && cachedMusicMediaState != null && cachedVideoMediaState != null) {
+            mainHandler.postDelayed(foregroundSwitchWatcher, FG_WATCH_INTERVAL_MS)
+        }
+    }
+
+    /**
      * 设备监控状态/变化事件复用通用悬浮横幅时的中断服务入口：
      * - 若当前正在展示媒体横幅或迷你胶囊，自动保存断点并暂停横幅读秒/进度条动画
      * - 弹出设备监控状态横幅并保持 holdDurationMs
@@ -191,6 +300,8 @@ object UniversalBannerHost {
                 interruptedMediaCheckpoint = InterruptedMediaCheckpoint(
                     state = cur,
                     wasCollapsedPill = isCollapsedPill,
+                    wasDotMode = isDotMode,
+                    wasEdgeDockSide = edgeDockSide,
                     savedAtElapsedMs = SystemClock.elapsedRealtime()
                 )
                 mainHandler.removeCallbacks(mediaTicker)
@@ -272,7 +383,10 @@ object UniversalBannerHost {
         currentState = resumedState
         currentKey = resumedState.notificationKey
 
-        if (cp.wasCollapsedPill) {
+        if (cp.wasDotMode) {
+            renderFloatingDot(ctx, resumedState, dockSide = cp.wasEdgeDockSide)
+            syncMediaAnchor(livePosMs, liveDurMs, livePlaying, liveSpeed)
+        } else if (cp.wasCollapsedPill) {
             renderCollapsedPill(ctx, resumedState)
             syncMediaAnchor(livePosMs, liveDurMs, livePlaying, liveSpeed)
         } else {
@@ -297,7 +411,11 @@ object UniversalBannerHost {
 
     private val mediaTicker: Runnable = object : Runnable {
         override fun run() {
-            if (currentView == null || !mediaPlaying || mediaSpeed <= 0f || mediaDurMs <= 0L) return
+            if (isUserDraggingOverlay) {
+                mainHandler.postDelayed(this, 120L)
+                return
+            }
+            if (currentView == null || isCollapsedPill || isDotMode || !mediaPlaying || mediaSpeed <= 0f || mediaDurMs <= 0L) return
             val isScreenOn = runCatching {
                 hostAppContext?.getSystemService(PowerManager::class.java)?.isInteractive != false
             }.getOrDefault(true)
@@ -461,6 +579,102 @@ object UniversalBannerHost {
         )
     }
 
+    private fun cacheMediaStateByType(st: BannerState) {
+        if (!st.isMedia) return
+        when (st.mediaContentType) {
+            MediaContentType.MUSIC -> cachedMusicMediaState = st
+            MediaContentType.VIDEO -> cachedVideoMediaState = st
+            else -> Unit
+        }
+        ensureForegroundSwitchWatcher()
+    }
+
+    private fun resolveSecondaryMediaState(primary: BannerState?): BannerState? {
+        if (primary == null || !primary.isMedia) return null
+        val other = when (primary.mediaContentType) {
+            MediaContentType.MUSIC -> cachedVideoMediaState
+            MediaContentType.VIDEO -> cachedMusicMediaState
+            else -> null
+        } ?: return null
+        if (other.packageName == primary.packageName) return null
+        return other
+    }
+
+    fun updateSecondaryMediaSource(
+        context: Context,
+        appName: String,
+        packageName: String,
+        title: String,
+        text: String,
+        contentIntent: PendingIntent?,
+        iconBitmap: Bitmap?,
+        actions: List<BannerAction>,
+        config: CapsuleConfig,
+        notificationKey: String?,
+        mediaDurationMs: Long,
+        mediaPositionMs: Long,
+        mediaPlaying: Boolean,
+        mediaContentType: MediaContentType,
+        mediaSupportsSeek: Boolean
+    ) {
+        val secState = BannerState(
+            appName = appName,
+            packageName = packageName,
+            title = title,
+            text = text,
+            contentIntent = contentIntent,
+            iconBitmap = iconBitmap,
+            actions = actions,
+            config = config,
+            notificationKey = notificationKey,
+            isPersistent = false,
+            collapsibleToPill = true,
+            isMedia = true,
+            mediaDurationMs = mediaDurationMs,
+            mediaPositionMs = mediaPositionMs,
+            mediaPlaying = mediaPlaying,
+            mediaContentType = mediaContentType,
+            mediaSupportsSeek = mediaSupportsSeek,
+            liveLyricLine = ""
+        )
+        mainHandler.post {
+            val prevSec = when (secState.mediaContentType) {
+                MediaContentType.MUSIC -> cachedMusicMediaState
+                MediaContentType.VIDEO -> cachedVideoMediaState
+                else -> null
+            }
+            val safeSec = if (secState.mediaDurationMs <= 0L &&
+                prevSec != null &&
+                prevSec.packageName == secState.packageName &&
+                prevSec.title.trim() == secState.title.trim() &&
+                prevSec.mediaDurationMs > 0L
+            ) {
+                secState.copy(mediaDurationMs = prevSec.mediaDurationMs)
+            } else {
+                secState
+            }
+            cacheMediaStateByType(safeSec)
+            // 若当前大卡片正处于展开态且此前尚未显示双源条，副源一就绪立即原地刷新展开卡片，0ms 弹出双源双控条！
+            val cur = currentState
+            val newlyAppeared = prevSec == null || prevSec.packageName != safeSec.packageName || prevSec.mediaPlaying != safeSec.mediaPlaying
+            if (newlyAppeared && currentView != null && !isCollapsedPill && !isDotMode &&
+                cur != null && cur.isMedia && cur.packageName != safeSec.packageName
+            ) {
+                hostAppContext?.let { renderExpandedBanner(it, cur) }
+            }
+        }
+    }
+
+    fun clearSecondaryMediaSource(keepType: MediaContentType) {
+        mainHandler.post {
+            when (keepType) {
+                MediaContentType.MUSIC -> cachedVideoMediaState = null
+                MediaContentType.VIDEO -> cachedMusicMediaState = null
+                else -> Unit
+            }
+        }
+    }
+
     fun showBanner(
         context: Context,
         appName: String,
@@ -510,12 +724,48 @@ object UniversalBannerHost {
         )
         mainHandler.post {
             hostAppContext = appCtx
+            val pinnedPkgNow = userPinnedMediaPackage
+            if (state.isMedia && pinnedPkgNow != null) {
+                val nowPin = SystemClock.elapsedRealtime()
+                if (nowPin < userPinnedMediaUntilElapsedMs) {
+                    if (state.packageName != pinnedPkgNow) {
+                        // 用户已手动切至另一媒体源：静默更新当前源缓存槽，绝不反抢主卡片/迷你胶囊，彻底杜绝反复横跳
+                        val prevSlot = when (state.mediaContentType) {
+                            MediaContentType.MUSIC -> cachedMusicMediaState
+                            MediaContentType.VIDEO -> cachedVideoMediaState
+                            else -> null
+                        }
+                        val safeSlot = if (state.mediaDurationMs <= 0L &&
+                            prevSlot != null &&
+                            prevSlot.packageName == state.packageName &&
+                            prevSlot.title.trim() == state.title.trim() &&
+                            prevSlot.mediaDurationMs > 0L
+                        ) state.copy(mediaDurationMs = prevSlot.mediaDurationMs) else state
+                        cacheMediaStateByType(safeSlot)
+                        val curPrimary = currentState
+                        val secChanged = prevSlot == null ||
+                            prevSlot.mediaPlaying != safeSlot.mediaPlaying ||
+                            prevSlot.title != safeSlot.title
+                        if (secChanged && currentView != null && !isCollapsedPill && !isDotMode &&
+                            curPrimary != null && curPrimary.isMedia && curPrimary.packageName == pinnedPkgNow
+                        ) {
+                            renderExpandedBanner(appCtx, curPrimary)
+                        }
+                        return@post
+                    }
+                } else {
+                    userPinnedMediaPackage = null
+                    userPinnedMediaUntilElapsedMs = 0L
+                }
+            }
             if (isSysInterruptActive && state.isMedia) {
                 // 设备监控状态插播展示期间，静默更新媒体断点快照（兼容插播中切歌/换封面），不打断当前状态展示
                 val oldCp = interruptedMediaCheckpoint
                 interruptedMediaCheckpoint = InterruptedMediaCheckpoint(
                     state = state,
                     wasCollapsedPill = oldCp?.wasCollapsedPill ?: false,
+                    wasDotMode = oldCp?.wasDotMode ?: false,
+                    wasEdgeDockSide = oldCp?.wasEdgeDockSide ?: 0,
                     savedAtElapsedMs = SystemClock.elapsedRealtime()
                 )
                 return@post
@@ -526,15 +776,64 @@ object UniversalBannerHost {
             val prev = currentState
             val sameAppOrKey = currentView != null && prev != null && (
                 (!notificationKey.isNullOrBlank() && currentKey == notificationKey) ||
-                    (prev.isMedia && state.isMedia && prev.packageName == state.packageName)
+                    (prev.packageName == state.packageName && (prev.isMedia || state.isMedia))
             )
-            currentState = state
+            // 1. 保留已有的可收起属性，防止同一媒体的普通通知刷新携带 collapsibleToPill=false 打破收起态
+            // 2. 总时长兜底：如果当前曲目/视频标题未变且新回调 duration <= 0，保留上一次的有效总时长，绝不归零覆盖
+            val preservedDurMs = if (state.isMedia && state.mediaDurationMs <= 0L) {
+                val cachedSame = when (state.mediaContentType) {
+                    MediaContentType.MUSIC -> cachedMusicMediaState
+                    MediaContentType.VIDEO -> cachedVideoMediaState
+                    else -> null
+                }
+                when {
+                    prev != null && prev.isMedia && prev.packageName == state.packageName &&
+                        prev.title.trim() == state.title.trim() && prev.mediaDurationMs > 0L -> prev.mediaDurationMs
+                    cachedSame != null && cachedSame.packageName == state.packageName &&
+                        cachedSame.title.trim() == state.title.trim() && cachedSame.mediaDurationMs > 0L -> cachedSame.mediaDurationMs
+                    else -> 0L
+                }
+            } else {
+                state.mediaDurationMs
+            }
+            val effectiveState = state.copy(
+                collapsibleToPill = if (sameAppOrKey && prev != null && prev.collapsibleToPill) true else state.collapsibleToPill,
+                mediaDurationMs = preservedDurMs
+            )
+            currentState = effectiveState
             currentKey = notificationKey
-            if (sameAppOrKey && isCollapsedPill && collapsibleToPill) {
-                // 已收起为迷你胶囊时，仅原地更新迷你胶囊图标、曲名与进度锚点，绝不重新弹出打扰
-                syncMediaAnchor(mediaPositionMs, mediaDurationMs, mediaPlaying, 1f)
-                if (state.iconBitmap != null && !state.iconBitmap.isRecycled) currentPillIconView?.setImageBitmap(state.iconBitmap)
-                setTextSmooth(currentPillText, buildPillTitle(state))
+            cacheMediaStateByType(effectiveState)
+            val stayCollapsedForMedia = currentView != null && (sameAppOrKey || (prev?.isMedia == true && effectiveState.isMedia))
+            if (stayCollapsedForMedia && isDotMode) {
+                // 已上滑收起为小圆点或停靠屏幕边缘时，跨视频/音乐源切换也仅静默同步锚点与图标，绝不自动展开
+                syncMediaAnchor(effectiveState.mediaPositionMs, effectiveState.mediaDurationMs, effectiveState.mediaPlaying, 1f)
+                if (effectiveState.iconBitmap != null && !effectiveState.iconBitmap.isRecycled) {
+                    currentDotIconView?.setImageBitmap(effectiveState.iconBitmap)
+                }
+                return@post
+            }
+            if (stayCollapsedForMedia && isCollapsedPill) {
+                // 已收起为迷你胶囊时，无论视频结束切回音乐、音乐切视频或双源同播，一律原地更新且同步窗口宽度，绝不自动展开打扰
+                syncMediaAnchor(effectiveState.mediaPositionMs, effectiveState.mediaDurationMs, effectiveState.mediaPlaying, 1f)
+                if (effectiveState.iconBitmap != null && !effectiveState.iconBitmap.isRecycled) {
+                    currentPillIconView?.setImageBitmap(effectiveState.iconBitmap)
+                }
+                val newPillTitle = buildPillTitle(effectiveState)
+                if (currentPillText?.text?.toString() != newPillTitle) {
+                    currentPillText?.text = newPillTitle
+                    if (!isUserDraggingOverlay) {
+                        currentPillText?.requestLayout()
+                        val rootGroup = currentView
+                        rootGroup?.requestLayout()
+                        Choreographer.getInstance().postFrameCallback {
+                            val wm = hostAppContext?.getSystemService(WindowManager::class.java)
+                            val lpNow = rootGroup?.layoutParams
+                            if (wm != null && lpNow != null && rootGroup.isAttachedToWindow && !isUserDraggingOverlay) {
+                                runCatching { wm.updateViewLayout(rootGroup, lpNow) }
+                            }
+                        }
+                    }
+                }
                 return@post
             }
             val canUpdateInPlace = sameAppOrKey && !isCollapsedPill && prev != null &&
@@ -556,15 +855,28 @@ object UniversalBannerHost {
                     setTextSmooth(currentDetailView, state.text)
                 }
                 currentPlayPauseBtn?.text = if (state.mediaPlaying) "暂停" else "播放"
-                if (state.isMedia && state.mediaDurationMs > 0L) {
-                    syncMediaAnchor(state.mediaPositionMs, state.mediaDurationMs, state.mediaPlaying, 1f)
+                if (effectiveState.isMedia && effectiveState.mediaDurationMs > 0L) {
+                    syncMediaAnchor(effectiveState.mediaPositionMs, effectiveState.mediaDurationMs, effectiveState.mediaPlaying, 1f)
                     val permille = ((mediaPosMs * 1000L) / mediaDurMs).toInt().coerceIn(0, 1000)
                     currentProgressBar?.progress = permille
                     currentTimeText?.text = "${formatMediaMs(mediaPosMs)} / ${formatMediaMs(mediaDurMs)}"
                 }
                 return@post
             }
-            renderExpandedBanner(appCtx, state)
+            // 核心防误弹：若该媒体此前已被收起为迷你胶囊或小圆点（中途只是被系统管家/普通通知临时顶掉），
+            // 媒体再次刷新时直接静默恢复为迷你胶囊或小圆点，绝不在用户未点击的情况下自动展开大卡片！
+            if (effectiveState.isMedia &&
+                (mediaPreferDotMode || mediaPreferCollapsedPill)
+            ) {
+                syncMediaAnchor(effectiveState.mediaPositionMs, effectiveState.mediaDurationMs, effectiveState.mediaPlaying, 1f)
+                if (mediaPreferDotMode) {
+                    renderFloatingDot(appCtx, effectiveState, dockSide = mediaPreferEdgeDockSide)
+                } else {
+                    renderCollapsedPill(appCtx, effectiveState)
+                }
+                return@post
+            }
+            renderExpandedBanner(appCtx, effectiveState)
         }
         return true
     }
@@ -704,6 +1016,11 @@ object UniversalBannerHost {
                 piv.tag = trackToken
                 piv.setImageBitmap(bmp)
             }
+            val div = currentDotIconView
+            if (div != null && (div.tag == null || div.tag == trackToken)) {
+                div.tag = trackToken
+                div.setImageBitmap(bmp)
+            }
             currentState = currentState?.copy(iconBitmap = bmp)
         }
     }
@@ -729,24 +1046,37 @@ object UniversalBannerHost {
             if (st.liveLyricLine == formatted) return@post
             val updated = st.copy(text = formatted, liveLyricLine = formatted)
             currentState = updated
-            val animMs = hostAppContext?.let { SystemPropertyProfile.scaledAnimDurationMs(it, 220L) } ?: 220L
-            if (animMs > 0L) {
-                runCatching {
-                    TransitionManager.beginDelayedTransition(
-                        rootGroup,
-                        ChangeBounds().setDuration(animMs).setInterpolator(
-                        if (isCollapsedPill) RenderPowerGovernor.powerSavingLyricInterpolator else smoothTextInterpolator
-                    )
-                    )
+            if (isDotMode) return@post
+            if (isUserDraggingOverlay) {
+                // 拖拽/惯性滑行期间：迷你胶囊 TextView 已锁定精确像素宽，直接赋值仅刷新 RenderNode 字形（~0.15ms），
+                // 0 requestLayout、0 WindowManager IPC、0 Surface 重分配，实现「拖拽中歌词实时刷新 + 120fps 0卡顿」；
+                // 松手稳态后再自动解锁宽度自适应新歌词长度
+                pendingLyricDuringDrag = key to formatted
+                if (isCollapsedPill) {
+                    val pillTitle = buildPillTitle(updated)
+                    if (currentPillText?.text?.toString() != pillTitle) {
+                        currentPillText?.text = pillTitle
+                    }
+                } else {
+                    currentDetailView?.text = formatted
                 }
+                return@post
             }
+            // 性能审计修复：不跑 TransitionManager(ChangeBounds)，直接更新 Text 后在下一 VSync 帧轻量同步一次
+            // WindowManager 尺寸，彻底杜绝歌词错位、裁切与延迟，同时保持 120fps 零抖动
             if (isCollapsedPill) {
-                setTextSmooth(currentPillText, buildPillTitle(updated))
-                // 通知 WindowManager 立即重新测量收起态胶囊宽度，确保横/竖屏空间足够时充分伸展
-                val wm = hostAppContext?.getSystemService(WindowManager::class.java)
-                val lpNow = rootGroup.layoutParams
-                if (wm != null && lpNow != null) {
-                    runCatching { wm.updateViewLayout(rootGroup, lpNow) }
+                val pillTitle = buildPillTitle(updated)
+                if (currentPillText?.text?.toString() != pillTitle) {
+                    currentPillText?.text = pillTitle
+                    currentPillText?.requestLayout()
+                    rootGroup.requestLayout()
+                    Choreographer.getInstance().postFrameCallback {
+                        val wm = hostAppContext?.getSystemService(WindowManager::class.java)
+                        val lpNow = rootGroup.layoutParams
+                        if (wm != null && lpNow != null && rootGroup.isAttachedToWindow && !isUserDraggingOverlay) {
+                            runCatching { wm.updateViewLayout(rootGroup, lpNow) }
+                        }
+                    }
                 }
             } else {
                 setTextSmooth(currentDetailView, formatted)
@@ -775,6 +1105,12 @@ object UniversalBannerHost {
                 liveLyricLine = pillText.ifBlank { st.liveLyricLine }
             )
             currentState = updated
+            if (isDotMode) {
+                if (iconBitmap != null && !iconBitmap.isRecycled) {
+                    currentDotIconView?.setImageBitmap(iconBitmap)
+                }
+                return@post
+            }
             if (isCollapsedPill) {
                 if (iconBitmap != null && !iconBitmap.isRecycled) {
                     currentPillIconView?.setImageBitmap(iconBitmap)
@@ -858,6 +1194,8 @@ object UniversalBannerHost {
         mainHandler.removeCallbacks(autoCollapseOrDismissRunnable)
         removeViewOnly()
         isCollapsedPill = false
+        isDotMode = false
+        currentDotIconView = null
 
         val wm = ctx.getSystemService(WindowManager::class.java) ?: return
         val bounds = wm.currentWindowMetrics.bounds
@@ -879,7 +1217,7 @@ object UniversalBannerHost {
         } else {
             maxOf(safeTopPx, safeTopPx + st.config.overlayBannerOffsetYPx.coerceIn(0, 320))
         }
-        currentDurationMs = overrideDurationMs ?: if (st.isPersistent) 60_000L else st.config.overlayBannerDurationSec.coerceIn(2, 15) * 1000L
+        currentDurationMs = overrideDurationMs ?: if (st.isPersistent) 60_000L else st.config.overlayBannerDurationSec.coerceIn(2, 30) * 1000L
 
         val view = buildExpandedView(ctx, st, isLandscape)
         val lp = WindowManager.LayoutParams(
@@ -900,15 +1238,25 @@ object UniversalBannerHost {
         }
 
         runCatching {
-            view.alpha = 1f
+            val curve = st.config.bannerAnimationCurve
+            val linearCurve = RenderPowerGovernor.isLinearCurve(curve)
+            view.alpha = 0f
             view.translationX = 0f
-            view.translationY = -dp(ctx, 18f).toFloat()
+            view.translationY = -dp(ctx, if (linearCurve) 20f else 26f).toFloat()
+            view.scaleX = if (linearCurve) 1f else 0.92f
+            view.scaleY = if (linearCurve) 1f else 0.92f
             wm.addView(view, lp)
             _lastAddViewError.value = ""
             currentView = view
-            val enterMs = SystemPropertyProfile.scaledAnimDurationMs(ctx, 190L)
+            val enterMs = SystemPropertyProfile.scaledAnimDurationMs(ctx, if (linearCurve) 180L else 240L)
             if (enterMs > 0L) {
-                view.animate().withLayer().translationY(0f).setDuration(enterMs).setInterpolator(DecelerateInterpolator())
+                view.animate().withLayer()
+                    .translationY(0f)
+                    .scaleX(1f)
+                    .scaleY(1f)
+                    .alpha(1f)
+                    .setDuration(enterMs)
+                    .setInterpolator(RenderPowerGovernor.resolveEnterInterpolator(curve))
                     .withEndAction {
                         // 入场动画结束后自动降档：媒体播放态回落至 BALANCED (60Hz)，非媒体静态横幅回落至 IDLE_LOW_POWER
                         val steadyLod = if (st.isMedia && st.mediaPlaying) {
@@ -927,6 +1275,9 @@ object UniversalBannerHost {
                     }.start()
             } else {
                 view.translationY = 0f
+                view.scaleX = 1f
+                view.scaleY = 1f
+                view.alpha = 1f
             }
             mainHandler.postDelayed(autoCollapseOrDismissRunnable, currentDurationMs)
             if (st.isMedia && st.mediaDurationMs > 0L) {
@@ -934,7 +1285,8 @@ object UniversalBannerHost {
             }
             val now = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date())
             _lastStatus.value = "$now 通用悬浮横幅已弹出：${st.appName} · ${st.title}"
-            AppLogger.i("Banner", "通用悬浮横幅弹出(TYPE_APPLICATION_OVERLAY) app=${st.appName} isMedia=${st.isMedia} type=${st.mediaContentType} acts=${st.actions.size} pill=${st.collapsibleToPill}")
+            val typeTag = if (st.isMedia) st.mediaContentType.name else "NORMAL"
+            AppLogger.i("Banner", "通用悬浮横幅弹出(TYPE_APPLICATION_OVERLAY) app=${st.appName} isMedia=${st.isMedia} type=$typeTag acts=${st.actions.size} pill=${st.collapsibleToPill}")
         }.onFailure { e ->
             val errMsg = "${e.javaClass.simpleName}: ${e.message ?: "addView 被系统拦截"}"
             _lastAddViewError.value = errMsg
@@ -969,6 +1321,16 @@ object UniversalBannerHost {
         mainHandler.removeCallbacks(mediaTicker)
         removeViewOnly()
         isCollapsedPill = true
+        isDotMode = false
+        edgeDockSide = 0
+        currentDotIconView = null
+        if (st.isMedia) {
+            mediaCollapsedPackage = st.packageName
+            mediaPreferCollapsedPill = true
+            mediaPreferDotMode = false
+            mediaPreferEdgeDockSide = 0
+        hostAppContext?.let { syncLockUnlockNotification(it, false) }
+        }
         currentIconView = null
         currentTitleView = null
         currentDetailView = null
@@ -1005,7 +1367,11 @@ object UniversalBannerHost {
             }
             elevation = dp(ctx, 8f).toFloat()
             setOnClickListener {
-                currentState?.let { renderExpandedBanner(ctx, it) }
+                currentState?.let {
+                    mediaPreferCollapsedPill = false
+                    mediaPreferDotMode = false
+                    renderExpandedBanner(ctx, it)
+                }
             }
         }
 
@@ -1045,11 +1411,181 @@ object UniversalBannerHost {
         val lp = buildPillLayoutParams(ctx, wm, st.config)
 
         runCatching {
+            when (st.config.pillLockMode) {
+                CapsuleConfig.PILL_LOCK_PASSTHROUGH -> {
+                    pill.alpha = 0.72f
+                    syncLockUnlockNotification(ctx, true)
+                }
+                CapsuleConfig.PILL_LOCK_GUARD -> {
+                    pill.alpha = 0.85f
+                    syncLockUnlockNotification(ctx, false)
+                }
+            }
             wm.addView(pill, lp)
             currentView = pill
             AppLogger.d("Banner", "通用悬浮胶囊已收起为迷你态 app=${st.appName}")
         }.onFailure { e ->
             AppLogger.w("Banner", "迷你悬浮胶囊创建失败：${e.message}")
+        }
+    }
+
+    /**
+     * 渲染小圆点 / 屏幕边缘停靠贴边圆点态：
+     * - dockSide = 0：展开卡片上滑收起后的顶部悬浮小圆点（点击或下拉滑出展开）
+     * - dockSide = -1 / +1：迷你胶囊或小圆点拖拽至左/右边缘后的半隐藏贴边停靠态（点击或向内侧滑出展开）
+     * - 保持媒体拦截会话 100% 存活，后台静默更新封面与进度，绝不与媒体拦截冲突
+     */
+    private fun renderFloatingDot(
+        ctx: Context,
+        st: BannerState,
+        dockSide: Int = 0,
+        customY: Int = -1
+    ) {
+        mainHandler.removeCallbacks(autoCollapseOrDismissRunnable)
+        mainHandler.removeCallbacks(mediaTicker)
+        removeViewOnly()
+        isCollapsedPill = false
+        isDotMode = true
+        edgeDockSide = dockSide
+        if (st.isMedia) {
+            mediaCollapsedPackage = st.packageName
+            mediaPreferCollapsedPill = false
+            mediaPreferDotMode = true
+            mediaPreferEdgeDockSide = dockSide
+        }
+        currentIconView = null
+        currentTitleView = null
+        currentDetailView = null
+        currentPlayPauseBtn = null
+        currentLyricBtn = null
+        currentPillIconView = null
+        currentPillText = null
+        seekBarResetAnimator?.cancel()
+        seekBarResetAnimator = null
+        currentProgressBar = null
+        currentTimeText = null
+
+        val wm = ctx.getSystemService(WindowManager::class.java) ?: return
+        val bounds = wm.currentWindowMetrics.bounds
+        val safeTop = getSafeTopOffsetPx(ctx, wm)
+        val bgInt = if (st.notificationKey == "sys_status_snapshot") {
+            st.config.resolveSysCapsuleBgColor()
+        } else {
+            st.config.resolveOverlayBannerBgColor()
+        }
+        val accentColor = CapsuleConfig.parseColorSafe(st.config.accentColorHex, Color.parseColor("#FF34D399"))
+        val strokeColor = Color.argb(140, Color.red(accentColor), Color.green(accentColor), Color.blue(accentColor))
+
+        val isEdgeDocked = dockSide != 0
+        val dotW = dp(ctx, if (isEdgeDocked) 32f else 38f)
+        val dotH = dp(ctx, if (isEdgeDocked) 44f else 38f)
+        val rFull = dp(ctx, 20f).toFloat()
+        val rZero = 0f
+
+        val dotView = SwipeableOverlayLayout(ctx, isPill = false, isDot = true).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadii = when (dockSide) {
+                    -1 -> floatArrayOf(rZero, rZero, rFull, rFull, rFull, rFull, rZero, rZero)
+                    1 -> floatArrayOf(rFull, rFull, rZero, rZero, rZero, rZero, rFull, rFull)
+                    else -> floatArrayOf(rFull, rFull, rFull, rFull, rFull, rFull, rFull, rFull)
+                }
+                setColor(bgInt)
+                setStroke(dp(ctx, 1.5f), strokeColor)
+            }
+            elevation = dp(ctx, 8f).toFloat()
+            setOnClickListener {
+                currentState?.let {
+                    mediaPreferCollapsedPill = false
+                    mediaPreferDotMode = false
+                    renderExpandedBanner(ctx, it)
+                }
+            }
+        }
+
+        val iconSz = dp(ctx, if (isEdgeDocked) 20f else 24f)
+        val iv = ImageView(ctx).apply {
+            layoutParams = LinearLayout.LayoutParams(iconSz, iconSz)
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            if (st.iconBitmap != null && !st.iconBitmap.isRecycled) {
+                setImageBitmap(st.iconBitmap)
+            } else {
+                setImageResource(R.drawable.ic_px_notifications)
+                imageTintList = ColorStateList.valueOf(accentColor)
+            }
+            clipToOutline = true
+            outlineProvider = object : ViewOutlineProvider() {
+                override fun getOutline(v: View, o: Outline) {
+                    o.setOval(0, 0, v.width, v.height)
+                }
+            }
+        }
+        currentDotIconView = iv
+        dotView.addView(iv)
+
+        val resolvedY = when {
+            customY >= 0 -> customY.coerceIn(safeTop, (bounds.height() - dotH - dp(ctx, 36f)).coerceAtLeast(safeTop))
+            lastDotY >= 0 && isEdgeDocked -> lastDotY.coerceIn(safeTop, (bounds.height() - dotH - dp(ctx, 36f)).coerceAtLeast(safeTop))
+            isEdgeDocked -> (bounds.height() / 3).coerceIn(safeTop, (bounds.height() - dotH - dp(ctx, 36f)).coerceAtLeast(safeTop))
+            else -> safeTop + dp(ctx, 4f)
+        }
+        lastDotY = resolvedY
+
+        val lp = WindowManager.LayoutParams(
+            dotW,
+            dotH,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            (WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN) or
+                (if (st.config.pillLockMode == CapsuleConfig.PILL_LOCK_PASSTHROUGH) WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE else 0),
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = when (dockSide) {
+                -1 -> Gravity.TOP or Gravity.START
+                1 -> Gravity.TOP or Gravity.END
+                else -> Gravity.TOP or Gravity.CENTER_HORIZONTAL
+            }
+            x = 0
+            y = resolvedY
+            layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+            RenderPowerGovernor.applyOverlayParamsLod(this, ctx, RenderPowerGovernor.RenderLod.IDLE_LOW_POWER)
+        }
+
+        runCatching {
+            val curve = st.config.bannerAnimationCurve
+            val linearCurve = RenderPowerGovernor.isLinearCurve(curve)
+            dotView.alpha = 0f
+            if (!linearCurve) {
+                dotView.scaleX = 0.65f
+                dotView.scaleY = 0.65f
+            }
+            wm.addView(dotView, lp)
+            currentView = dotView
+            val animMs = SystemPropertyProfile.scaledAnimDurationMs(ctx, if (linearCurve) 140L else 210L)
+            if (animMs > 0L) {
+                dotView.animate().withLayer()
+                    .scaleX(1f)
+                    .scaleY(1f)
+                    .alpha(if (isEdgeDocked) 0.88f else 0.96f)
+                    .setDuration(animMs)
+                    .setInterpolator(RenderPowerGovernor.resolveEnterInterpolator(curve))
+                    .start()
+            } else {
+                dotView.scaleX = 1f
+                dotView.scaleY = 1f
+                dotView.alpha = if (isEdgeDocked) 0.88f else 0.96f
+            }
+            val modeLabel = when (dockSide) {
+                -1 -> "左边缘停靠圆点"
+                1 -> "右边缘停靠圆点"
+                else -> "顶部悬浮小圆点"
+            }
+            AppLogger.d("Banner", "通用悬浮窗已切换至$modeLabel app=${st.appName}")
+        }.onFailure { e ->
+            AppLogger.e("Banner", "悬浮小圆点 addView 失败", e)
         }
     }
 
@@ -1070,9 +1606,10 @@ object UniversalBannerHost {
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+            (WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                 WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
-                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN) or
+                (if (cfg.pillLockMode == CapsuleConfig.PILL_LOCK_PASSTHROUGH) WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE else 0),
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = grav
@@ -1115,6 +1652,124 @@ object UniversalBannerHost {
         return true
     }
 
+    /**
+     * 桌面歌词同款「完全触摸穿透锁定 (FLAG_NOT_TOUCHABLE)」：
+     * - locked = true：给迷你胶囊 / 小圆点窗口加上 FLAG_NOT_TOUCHABLE，手指点击/滑动直接穿透到底层游戏或应用，100% 零误触；
+     *   同时在通知栏发送一条静默「点击解锁悬浮胶囊」快捷通知（下拉通知栏点一下即可秒解锁）。
+     * - locked = false：立即移除 FLAG_NOT_TOUCHABLE 恢复交互，并自动撤销解锁通知。
+     */
+    fun setPillTouchLocked(context: Context, locked: Boolean) {
+        setPillLockMode(
+            context,
+            if (locked) CapsuleConfig.PILL_LOCK_PASSTHROUGH else CapsuleConfig.PILL_LOCK_NONE
+        )
+    }
+
+    /**
+     * 双档锁定控制：
+     * - PILL_LOCK_GUARD（防误触锁）：屏蔽单击展开、滑动与拖拽，直接在胶囊上长按 650ms 震动即可原地秒解锁（无需下拉通知栏）
+     * - PILL_LOCK_PASSTHROUGH（穿透锁）：加上 FLAG_NOT_TOUCHABLE 完全触摸穿透底层游戏，下拉通知栏一键解锁
+     * - PILL_LOCK_NONE（解锁）：恢复正常点击、长按菜单与拖拽
+     */
+    fun setPillLockMode(context: Context, mode: String) {
+        val appCtx = context.applicationContext
+        val isPassthrough = mode == CapsuleConfig.PILL_LOCK_PASSTHROUGH
+        val isAnyLocked = mode != CapsuleConfig.PILL_LOCK_NONE
+        val updatedCfg = runCatching {
+            val prefs = com.app.magiccapsule.data.CapsulePrefs(appCtx)
+            prefs.load().copy(
+                lockUniversalPillPosition = isAnyLocked,
+                pillLockMode = mode
+            ).also { prefs.save(it) }
+        }.getOrNull()
+        syncLockUnlockNotification(appCtx, isPassthrough)
+        mainHandler.post {
+            hostAppContext = appCtx
+            if (updatedCfg != null) {
+                currentState = currentState?.copy(config = updatedCfg)
+            }
+            val view = currentView
+            val wm = appCtx.getSystemService(WindowManager::class.java)
+            val lp = view?.layoutParams as? WindowManager.LayoutParams
+            if (view != null && wm != null && lp != null && view.isAttachedToWindow && (isCollapsedPill || isDotMode)) {
+                lp.flags = if (isPassthrough) {
+                    lp.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+                } else {
+                    lp.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
+                }
+                view.animate().cancel()
+                view.scaleX = 1f
+                view.scaleY = 1f
+                view.translationX = 0f
+                view.translationY = 0f
+                view.alpha = when {
+                    isPassthrough -> 0.72f
+                    mode == CapsuleConfig.PILL_LOCK_GUARD -> 0.85f
+                    isDotMode && edgeDockSide != 0 -> 0.88f
+                    else -> 1f
+                }
+                view.requestLayout()
+                runCatching { wm.updateViewLayout(view, lp) }
+            }
+            val logMsg = when (mode) {
+                CapsuleConfig.PILL_LOCK_GUARD -> "悬浮胶囊已开启「防误触锁」（屏蔽点击与拖拽，长按胶囊 0.65s 原地秒解锁）"
+                CapsuleConfig.PILL_LOCK_PASSTHROUGH -> "悬浮胶囊已开启「触摸穿透锁」（FLAG_NOT_TOUCHABLE，下拉通知栏一键解锁）"
+                else -> "悬浮胶囊已解锁，恢复交互与拖拽"
+            }
+            AppLogger.i("Banner", logMsg)
+        }
+    }
+
+    private fun syncLockUnlockNotification(ctx: Context, locked: Boolean) {
+        runCatching {
+            val nm = ctx.getSystemService(NotificationManager::class.java) ?: return
+            if (!locked) {
+                nm.cancel(NOTIFY_ID_PILL_LOCK)
+                return
+            }
+            if (nm.getNotificationChannel(CHANNEL_ID_PILL_LOCK) == null) {
+                val ch = NotificationChannel(
+                    CHANNEL_ID_PILL_LOCK,
+                    "悬浮胶囊解锁快捷栏",
+                    NotificationManager.IMPORTANCE_LOW
+                ).apply {
+                    description = "悬浮胶囊处于触摸穿透锁定时，下拉通知栏点击即可一键解锁"
+                    setSound(null, null)
+                    enableVibration(false)
+                    setShowBadge(false)
+                }
+                nm.createNotificationChannel(ch)
+            }
+            val unlockPi = PendingIntent.getBroadcast(
+                ctx,
+                10089,
+                Intent(ctx, MediaControlReceiver::class.java).setAction(MediaControlReceiver.ACTION_UNLOCK_PILL),
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            val notif = Notification.Builder(ctx, CHANNEL_ID_PILL_LOCK)
+                .setSmallIcon(R.drawable.ic_px_shield)
+                .setContentTitle("悬浮胶囊已锁定（触摸穿透防误触）")
+                .setContentText("点击此处一键解锁，恢复点击与拖拽")
+                .setOngoing(true)
+                .setOnlyAlertOnce(true)
+                .setContentIntent(unlockPi)
+                .addAction(Notification.Action.Builder(null, "解锁悬浮胶囊", unlockPi).build())
+                .build()
+            nm.notify(NOTIFY_ID_PILL_LOCK, notif)
+        }
+    }
+
+    fun refreshMiniPillLyricPreference(config: CapsuleConfig) {
+        mainHandler.post {
+            val st = currentState ?: return@post
+            val updated = st.copy(config = config)
+            currentState = updated
+            if (isCollapsedPill && currentView != null) {
+                setTextSmooth(currentPillText, buildPillTitle(updated))
+            }
+        }
+    }
+
     fun updatePillPositionLive(context: Context, config: CapsuleConfig) {
         val appCtx = context.applicationContext
         mainHandler.post {
@@ -1129,6 +1784,9 @@ object UniversalBannerHost {
     }
 
     private fun buildPillTitle(st: BannerState): String {
+        if (st.isMedia && !st.config.showLyricInUniversalMiniPill) {
+            return st.title.ifBlank { st.appName }
+        }
         val raw = when {
             st.isMedia && st.mediaContentType == MediaContentType.MUSIC && st.liveLyricLine.isNotBlank() -> st.liveLyricLine.trim()
             st.title.isNotBlank() && st.title != st.appName -> st.title
@@ -1244,6 +1902,42 @@ object UniversalBannerHost {
             }
             row.addView(btnMin)
         }
+        val secondaryMedia = if (st.isMedia) resolveSecondaryMediaState(st) else null
+        if (secondaryMedia != null) {
+            val switcherRow = LinearLayout(ctx).apply {
+                isClickable = true
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = dp(ctx, 6f) }
+            }
+            val primaryTag = if (st.mediaContentType == MediaContentType.VIDEO) "视频 · ${st.appName}" else "音乐 · ${st.appName}"
+            val secondaryTag = if (secondaryMedia.mediaContentType == MediaContentType.VIDEO) "视频 · ${secondaryMedia.appName}" else "音乐 · ${secondaryMedia.appName}"
+            val activeChip = makePillButton(
+                ctx, primaryTag, Color.WHITE, accentColor, 11f, 26, padHDp = 10f
+            ) {}.apply {
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    marginEnd = dp(ctx, 6f)
+                }
+            }
+            val switchChip = makePillButton(
+                ctx, "切至$secondaryTag", detailColor, Color.argb(42, 255, 255, 255), 11f, 26, padHDp = 10f
+            ) {
+                userPinnedMediaPackage = secondaryMedia.packageName
+                userPinnedMediaUntilElapsedMs = SystemClock.elapsedRealtime() + USER_PIN_MEDIA_LOCK_MS
+                currentState = secondaryMedia
+                currentKey = secondaryMedia.notificationKey
+                syncMediaAnchor(secondaryMedia.mediaPositionMs, secondaryMedia.mediaDurationMs, secondaryMedia.mediaPlaying, 1f)
+                renderExpandedBanner(ctx, secondaryMedia)
+            }.apply {
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            }
+            switcherRow.addView(activeChip)
+            switcherRow.addView(switchChip)
+            root.addView(switcherRow)
+        }
         root.addView(row)
 
         if (st.isMedia && st.mediaDurationMs > 0L) {
@@ -1284,9 +1978,13 @@ object UniversalBannerHost {
             val list = mutableListOf<BannerAction>()
             when (st.mediaContentType) {
                 MediaContentType.VIDEO, MediaContentType.RECORDER -> {
-                    if (st.mediaSupportsSeek) list.add(BannerAction("快退", null))
+                    val hasSeekAct = st.mediaSupportsSeek || st.actions.any {
+                        val t = it.title.lowercase(Locale.ROOT)
+                        t.contains("rewind") || t.contains("forward") || t.contains("快退") || t.contains("快进")
+                    }
+                    if (hasSeekAct) list.add(BannerAction("快退", null))
                     list.add(BannerAction(playLabel, null))
-                    if (st.mediaSupportsSeek) list.add(BannerAction("快进", null))
+                    if (hasSeekAct) list.add(BannerAction("快进", null))
                 }
                 MediaContentType.MUSIC -> {
                     list.add(BannerAction("上一曲", null))
@@ -1373,6 +2071,76 @@ object UniversalBannerHost {
             root.addView(actionRow)
         }
 
+        // 双源同屏独立控制条：主源控制下方直接给出副源（音乐/视频）快捷播控，无需切换即可同时独立控制两个源
+        if (secondaryMedia != null) {
+            val secRow = LinearLayout(ctx).apply {
+                isClickable = true
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(ctx, 8f), dp(ctx, 6f), dp(ctx, 8f), dp(ctx, 6f))
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.RECTANGLE
+                    cornerRadius = dp(ctx, 14f).toFloat()
+                    setColor(Color.argb(36, 255, 255, 255))
+                }
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = dp(ctx, 8f) }
+            }
+            val secLabel = if (secondaryMedia.mediaContentType == MediaContentType.VIDEO) "视频" else "音乐"
+            val secTitleTv = TextView(ctx).apply {
+                text = "[$secLabel] ${secondaryMedia.title.ifBlank { secondaryMedia.appName }}"
+                setTextColor(detailColor)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    marginEnd = dp(ctx, 6f)
+                }
+            }
+            secRow.addView(secTitleTv)
+            var secPlayingNow = secondaryMedia.mediaPlaying
+            val secPlayLabel = if (secPlayingNow) "暂停" else "播放"
+            val secButtons = if (secondaryMedia.mediaContentType == MediaContentType.VIDEO) {
+                listOf("快退", secPlayLabel, "快进")
+            } else {
+                listOf("上一曲", secPlayLabel, "下一曲")
+            }
+            var secPlayBtnRef: TextView? = null
+            secButtons.forEachIndexed { idx, label ->
+                val isPlayBtn = (label == "暂停" || label == "播放")
+                val secBtn = makePillButton(
+                    ctx, label,
+                    if (isPlayBtn) Color.WHITE else accentColor,
+                    btnBg, 11f, 30, padHDp = 8f
+                ) {
+                    // 操作副源按钮时顺手锁定当前主源 18 秒，防止副源状态回推把主卡片抢走
+                    userPinnedMediaPackage = st.packageName
+                    userPinnedMediaUntilElapsedMs = SystemClock.elapsedRealtime() + USER_PIN_MEDIA_LOCK_MS
+                    val cmdTitle = if (isPlayBtn) "播放/暂停" else label
+                    executeAction(ctx, BannerAction(cmdTitle, null), secondaryMedia)
+                    if (isPlayBtn) {
+                        secPlayingNow = !secPlayingNow
+                        cacheMediaStateByType(secondaryMedia.copy(mediaPlaying = secPlayingNow))
+                        secPlayBtnRef?.text = if (secPlayingNow) "暂停" else "播放"
+                    }
+                    mainHandler.removeCallbacks(autoCollapseOrDismissRunnable)
+                    mainHandler.postDelayed(autoCollapseOrDismissRunnable, currentDurationMs)
+                }.apply {
+                    layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.WRAP_CONTENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT
+                    ).apply {
+                        if (idx > 0) marginStart = dp(ctx, 4f)
+                    }
+                }
+                if (isPlayBtn) secPlayBtnRef = secBtn
+                secRow.addView(secBtn)
+            }
+            root.addView(secRow)
+        }
+
         return root
     }
 
@@ -1386,12 +2154,40 @@ object UniversalBannerHost {
             else -> null
         }
         if (mediaCmd != null) {
-            val handled = CapsuleNotificationListener.dispatchPinnedMediaCommand(ctx, mediaCmd.first)
+            val handled = CapsuleNotificationListener.dispatchPinnedMediaCommand(ctx, mediaCmd.first, st.packageName)
             if (handled) {
+                if ((act.title == "快退" || act.title == "快进") && currentState?.packageName == st.packageName && mediaDurMs > 0L) {
+                    val delta = if (act.title == "快退") -10_000L else 10_000L
+                    val elapsed = if (mediaPlaying && mediaSpeed > 0f) {
+                        ((SystemClock.elapsedRealtime() - mediaAnchorElapsedMs) * mediaSpeed).toLong().coerceAtLeast(0L)
+                    } else 0L
+                    val nextPos = (mediaPosMs + elapsed + delta).coerceIn(0L, mediaDurMs)
+                    syncMediaAnchor(nextPos, mediaDurMs, mediaPlaying, if (mediaSpeed > 0f) mediaSpeed else 1f)
+                    val permille = ((nextPos * 1000L) / mediaDurMs).toInt().coerceIn(0, 1000)
+                    currentProgressBar?.progress = permille
+                    currentTimeText?.text = "${formatMediaMs(nextPos)} / ${formatMediaMs(mediaDurMs)}"
+                }
                 CapsuleNotificationListener.scheduleImmediateMediaResync()
                 return
             }
-            if (act.title == "快退" || act.title == "快进") return
+            if (act.title == "快退" || act.title == "快进") {
+                // 兜底：若 MediaSession 暂未响应快进/快退，尝试触发通知栏原生的 rewind/forward 按钮（如哔哩哔哩后台播控）
+                val fallbackNames = if (act.title == "快退") listOf("rewind", "快退", "后退") else listOf("forward", "快进", "前进")
+                for (name in fallbackNames) {
+                    if (CapsuleNotificationListener.triggerFreshNotificationAction(ctx, st.notificationKey, st.packageName, name)) {
+                        CapsuleNotificationListener.scheduleImmediateMediaResync()
+                        return
+                    }
+                }
+                val matchedNotifAct = st.actions.firstOrNull { a ->
+                    fallbackNames.any { kw -> a.title.contains(kw, ignoreCase = true) }
+                }
+                if (matchedNotifAct != null && sendPendingIntentCompat(ctx, matchedNotifAct.intent)) {
+                    CapsuleNotificationListener.scheduleImmediateMediaResync()
+                    return
+                }
+                return
+            }
             if (sendPendingIntentCompat(ctx, act.intent)) {
                 CapsuleNotificationListener.scheduleImmediateMediaResync()
                 return
@@ -1479,11 +2275,16 @@ object UniversalBannerHost {
     }
 
     private fun removeViewOnly() {
+        dismissQuickMenu()
         mainHandler.removeCallbacks(mediaTicker)
         seekBarResetAnimator?.cancel()
         seekBarResetAnimator = null
+        isUserDraggingOverlay = false
+        pendingLyricDuringDrag = null
+        pillDragLockedTextWidthPx = 0
         val v = currentView ?: return
         currentView = null
+        runCatching { if (v.layerType != View.LAYER_TYPE_NONE) v.setLayerType(View.LAYER_TYPE_NONE, null) }
         val wm = hostAppContext?.getSystemService(WindowManager::class.java)
         runCatching { wm?.removeViewImmediate(v) }
     }
@@ -1491,10 +2292,19 @@ object UniversalBannerHost {
     private fun removeViewImmediate() {
         mainHandler.removeCallbacks(autoCollapseOrDismissRunnable)
         mainHandler.removeCallbacks(mediaTicker)
+        mainHandler.removeCallbacks(foregroundSwitchWatcher)
         removeViewOnly()
+        userPinnedMediaPackage = null
+        userPinnedMediaUntilElapsedMs = 0L
         currentKey = null
         currentState = null
         isCollapsedPill = false
+        isDotMode = false
+        edgeDockSide = 0
+        currentDotIconView = null
+        // 保留用户的 mediaPreferCollapsedPill / mediaPreferDotMode 收起偏好：
+        // 防止刷短视频切换间隙旧视频短暂停止触发 dismiss 后，下一个视频自动弹出大卡片打扰；
+        // 仅在用户主动点击/滑出展开时才重置为 false。
         currentIconView = null
         currentTitleView = null
         currentDetailView = null
@@ -1533,17 +2343,682 @@ object UniversalBannerHost {
         }
     }
 
+    private fun dismissQuickMenu() {
+        mainHandler.removeCallbacks(quickMenuAutoDismissRunnable)
+        val qv = quickMenuView ?: return
+        quickMenuView = null
+        val wm = hostAppContext?.getSystemService(WindowManager::class.java)
+        runCatching { wm?.removeViewImmediate(qv) }
+    }
+
+    /**
+     * 迷你悬浮胶囊 / 小圆点长按跟随式快捷操作栏：
+     * 自动紧贴当前胶囊所在坐标弹出（下方空间不足时自动翻转至上方），
+     * 让用户单手原地即可完成播控、展开、贴边圆点、打开应用或关闭，无需伸手去摸屏幕顶部。
+     */
+    private fun showPillQuickMenu(
+        ctx: Context,
+        st: BannerState,
+        anchorCenterX: Int,
+        anchorTopY: Int,
+        anchorBottomY: Int
+    ) {
+        dismissQuickMenu()
+        val wm = ctx.getSystemService(WindowManager::class.java) ?: return
+        val bounds = wm.currentWindowMetrics.bounds
+        val screenW = bounds.width()
+        val screenH = bounds.height()
+        val safeTop = getSafeTopOffsetPx(ctx, wm)
+
+        val bgInt = if (st.notificationKey == "sys_status_snapshot") {
+            st.config.resolveSysCapsuleBgColor()
+        } else {
+            st.config.resolveOverlayBannerBgColor()
+        }
+        val btnBg = CapsuleConfig.parseColorSafe(st.config.btnBgHex, Color.parseColor("#FF065F46"))
+        val accentColor = CapsuleConfig.parseColorSafe(st.config.accentColorHex, Color.parseColor("#FF34D399"))
+        val borderColor = Color.argb(120, Color.red(accentColor), Color.green(accentColor), Color.blue(accentColor))
+
+        val menuRoot = object : LinearLayout(ctx) {
+            override fun onTouchEvent(event: MotionEvent): Boolean {
+                if (event.actionMasked == MotionEvent.ACTION_OUTSIDE) {
+                    dismissQuickMenu()
+                    return true
+                }
+                return super.onTouchEvent(event)
+            }
+        }.apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(ctx, 10f), dp(ctx, 8f), dp(ctx, 10f), dp(ctx, 8f))
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(ctx, 18f).toFloat()
+                setColor(bgInt)
+                setStroke(dp(ctx, 1f), borderColor)
+            }
+            elevation = dp(ctx, 12f).toFloat()
+        }
+
+        fun resetAutoClose() {
+            mainHandler.removeCallbacks(quickMenuAutoDismissRunnable)
+            mainHandler.postDelayed(quickMenuAutoDismissRunnable, 4500L)
+        }
+
+        fun makeQuickRow(items: List<Triple<String, Int, () -> Unit>>): LinearLayout {
+            return LinearLayout(ctx).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                items.forEachIndexed { idx, (label, fgColor, action) ->
+                    val b = makePillButton(
+                        ctx = ctx,
+                        label = label,
+                        textColor = fgColor,
+                        bgColor = if (fgColor == Color.parseColor("#FFFCA5A5")) Color.parseColor("#52EF4444") else btnBg,
+                        textSp = 12f,
+                        heightDp = 34,
+                        padHDp = 10f
+                    ) {
+                        action()
+                    }.apply {
+                        layoutParams = LinearLayout.LayoutParams(
+                            LinearLayout.LayoutParams.WRAP_CONTENT,
+                            LinearLayout.LayoutParams.WRAP_CONTENT
+                        ).apply {
+                            if (idx > 0) marginStart = dp(ctx, 6f)
+                        }
+                    }
+                    addView(b)
+                }
+            }
+        }
+
+        // 第一行：如果是媒体胶囊，提供原地播控按钮（点击不关闭菜单，方便连点切歌）
+        if (st.isMedia) {
+            val playLabel = if (st.mediaPlaying) "暂停" else "播放"
+            val mediaItems = when (st.mediaContentType) {
+                MediaContentType.VIDEO, MediaContentType.RECORDER -> listOf(
+                    Triple("快退", accentColor) {
+                        executeAction(ctx, BannerAction("快退", null), currentState ?: st)
+                        resetAutoClose()
+                    },
+                    Triple(playLabel, Color.WHITE) {
+                        executeAction(ctx, BannerAction(playLabel, null), currentState ?: st)
+                        resetAutoClose()
+                    },
+                    Triple("快进", accentColor) {
+                        executeAction(ctx, BannerAction("快进", null), currentState ?: st)
+                        resetAutoClose()
+                    }
+                )
+                MediaContentType.MUSIC -> listOf(
+                    Triple("上一曲", accentColor) {
+                        executeAction(ctx, BannerAction("上一曲", null), currentState ?: st)
+                        resetAutoClose()
+                    },
+                    Triple(playLabel, Color.WHITE) {
+                        executeAction(ctx, BannerAction(playLabel, null), currentState ?: st)
+                        resetAutoClose()
+                    },
+                    Triple("下一曲", accentColor) {
+                        executeAction(ctx, BannerAction("下一曲", null), currentState ?: st)
+                        resetAutoClose()
+                    }
+                )
+            }
+            menuRoot.addView(makeQuickRow(mediaItems))
+            val secQuick = resolveSecondaryMediaState(currentState ?: st)
+            if (secQuick != null) {
+                val secTag = if (secQuick.mediaContentType == MediaContentType.VIDEO) "切视频" else "切音乐"
+                val secPlay = if (secQuick.mediaPlaying) "副暂停" else "副播放"
+                val secRowItems = when (secQuick.mediaContentType) {
+                    MediaContentType.VIDEO -> listOf(
+                        Triple(secTag, Color.WHITE) {
+                            userPinnedMediaPackage = secQuick.packageName
+                            userPinnedMediaUntilElapsedMs = SystemClock.elapsedRealtime() + USER_PIN_MEDIA_LOCK_MS
+                            currentState = secQuick
+                            currentKey = secQuick.notificationKey
+                            dismissQuickMenu()
+                            renderCollapsedPill(ctx, secQuick)
+                        },
+                        Triple("快退", accentColor) {
+                            executeAction(ctx, BannerAction("快退", null), secQuick)
+                            resetAutoClose()
+                        },
+                        Triple(secPlay, Color.WHITE) {
+                            executeAction(ctx, BannerAction("播放/暂停", null), secQuick)
+                            cacheMediaStateByType(secQuick.copy(mediaPlaying = !secQuick.mediaPlaying))
+                            resetAutoClose()
+                        },
+                        Triple("快进", accentColor) {
+                            executeAction(ctx, BannerAction("快进", null), secQuick)
+                            resetAutoClose()
+                        }
+                    )
+                    else -> listOf(
+                        Triple(secTag, Color.WHITE) {
+                            userPinnedMediaPackage = secQuick.packageName
+                            userPinnedMediaUntilElapsedMs = SystemClock.elapsedRealtime() + USER_PIN_MEDIA_LOCK_MS
+                            currentState = secQuick
+                            currentKey = secQuick.notificationKey
+                            dismissQuickMenu()
+                            renderCollapsedPill(ctx, secQuick)
+                        },
+                        Triple("上一曲", accentColor) {
+                            executeAction(ctx, BannerAction("上一曲", null), secQuick)
+                            resetAutoClose()
+                        },
+                        Triple(secPlay, Color.WHITE) {
+                            executeAction(ctx, BannerAction("播放/暂停", null), secQuick)
+                            cacheMediaStateByType(secQuick.copy(mediaPlaying = !secQuick.mediaPlaying))
+                            resetAutoClose()
+                        },
+                        Triple("下一曲", accentColor) {
+                            executeAction(ctx, BannerAction("下一曲", null), secQuick)
+                            resetAutoClose()
+                        }
+                    )
+                }
+                menuRoot.addView(makeQuickRow(secRowItems).apply {
+                    layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.WRAP_CONTENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT
+                    ).apply { topMargin = dp(ctx, 6f) }
+                })
+            }
+        }
+
+        // 第二行（或单行）：快捷调整按钮（展开 / 贴边圆点 / 打开 / 关闭）
+        val dockLabel = if (isDotMode) "迷你条" else "贴边"
+        val controlItems = listOf(
+            Triple("展开", Color.WHITE) {
+                dismissQuickMenu()
+                val cur = currentState
+                if (cur != null) renderExpandedBanner(ctx, cur)
+            },
+            Triple(dockLabel, accentColor) {
+                dismissQuickMenu()
+                val cur = currentState ?: st
+                if (isDotMode) {
+                    renderCollapsedPill(ctx, cur)
+                } else {
+                    val side = if (anchorCenterX < screenW / 2) -1 else 1
+                    renderFloatingDot(ctx, cur, dockSide = side, customY = anchorTopY)
+                }
+            },
+            Triple("打开", Color.WHITE) {
+                dismissQuickMenu()
+                openSourceApp(ctx, st.contentIntent, st.packageName)
+            },
+            Triple("关闭", Color.parseColor("#FFFCA5A5")) {
+                dismissQuickMenu()
+                removeViewImmediate()
+            }
+        )
+        val ctrlRow = makeQuickRow(controlItems).apply {
+            if (st.isMedia) {
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = dp(ctx, 6f) }
+            }
+        }
+        menuRoot.addView(ctrlRow)
+
+        // 第三行：位置控制（锁定/解锁位置 防误触 + 一键恢复默认位置）
+        val curLockMode = (currentState?.config ?: st.config).pillLockMode
+        val posItems = listOf(
+            Triple(
+                if (curLockMode == CapsuleConfig.PILL_LOCK_GUARD) "解除防误触" else "长按锁",
+                if (curLockMode == CapsuleConfig.PILL_LOCK_GUARD) Color.parseColor("#FFFCD34D") else accentColor
+            ) {
+                dismissQuickMenu()
+                setPillLockMode(
+                    ctx,
+                    if (curLockMode == CapsuleConfig.PILL_LOCK_GUARD) CapsuleConfig.PILL_LOCK_NONE else CapsuleConfig.PILL_LOCK_GUARD
+                )
+            },
+            Triple("穿透锁", Color.parseColor("#FF93C5FD")) {
+                dismissQuickMenu()
+                setPillLockMode(ctx, CapsuleConfig.PILL_LOCK_PASSTHROUGH)
+            },
+            Triple("恢复位置", Color.WHITE) {
+                dismissQuickMenu()
+                val cur = currentState ?: st
+                lastDotY = -1
+                edgeDockSide = 0
+                mediaPreferEdgeDockSide = 0
+                val updatedCfg = runCatching {
+                    val prefs = com.app.magiccapsule.data.CapsulePrefs(ctx)
+                    prefs.load().copy(
+                        universalPillAnchor = "below_notch",
+                        universalPillOffsetXPx = 0,
+                        universalPillOffsetYPx = 0,
+                        lockUniversalPillPosition = false,
+                        pillLockMode = CapsuleConfig.PILL_LOCK_NONE
+                    ).also { prefs.save(it) }
+                }.getOrDefault(
+                    cur.config.copy(
+                        universalPillAnchor = "below_notch",
+                        universalPillOffsetXPx = 0,
+                        universalPillOffsetYPx = 0,
+                        lockUniversalPillPosition = false,
+                        pillLockMode = CapsuleConfig.PILL_LOCK_NONE
+                    )
+                )
+                val resetState = cur.copy(config = updatedCfg)
+                currentState = resetState
+                renderCollapsedPill(ctx, resetState)
+                AppLogger.i("Banner", "已一键恢复迷你悬浮胶囊至默认安全位置")
+            }
+        )
+        val posRow = makeQuickRow(posItems).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(ctx, 6f) }
+        }
+        menuRoot.addView(posRow)
+
+        // 预先测量菜单尺寸，智能跟随胶囊当前位置（下方放不下自动翻转至胶囊上方）
+        menuRoot.measure(
+            View.MeasureSpec.makeMeasureSpec(screenW - dp(ctx, 24f), View.MeasureSpec.AT_MOST),
+            View.MeasureSpec.makeMeasureSpec(screenH / 2, View.MeasureSpec.AT_MOST)
+        )
+        val menuW = menuRoot.measuredWidth.coerceAtLeast(dp(ctx, 180f))
+        val menuH = menuRoot.measuredHeight.coerceAtLeast(dp(ctx, 48f))
+        val gap = dp(ctx, 8f)
+        val marginH = dp(ctx, 12f)
+
+        val placeAbove = (anchorBottomY + gap + menuH) > (screenH - dp(ctx, 32f))
+        val targetY = if (placeAbove) {
+            (anchorTopY - gap - menuH).coerceAtLeast(safeTop)
+        } else {
+            (anchorBottomY + gap).coerceAtLeast(safeTop)
+        }
+        val targetX = (anchorCenterX - menuW / 2).coerceIn(marginH, (screenW - menuW - marginH).coerceAtLeast(marginH))
+
+        val lp = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            x = targetX
+            y = targetY
+            layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+            RenderPowerGovernor.applyOverlayParamsLod(this, ctx, RenderPowerGovernor.RenderLod.BALANCED)
+        }
+
+        runCatching {
+            val curve = st.config.bannerAnimationCurve
+            val linearCurve = RenderPowerGovernor.isLinearCurve(curve)
+            menuRoot.alpha = 0f
+            if (!linearCurve) {
+                menuRoot.scaleX = 0.88f
+                menuRoot.scaleY = 0.88f
+                menuRoot.translationY = if (placeAbove) dp(ctx, 10f).toFloat() else -dp(ctx, 10f).toFloat()
+            }
+            wm.addView(menuRoot, lp)
+            quickMenuView = menuRoot
+            val animMs = SystemPropertyProfile.scaledAnimDurationMs(ctx, if (linearCurve) 130L else 190L)
+            if (animMs > 0L) {
+                menuRoot.animate().withLayer()
+                    .alpha(1f)
+                    .scaleX(1f)
+                    .scaleY(1f)
+                    .translationY(0f)
+                    .setDuration(animMs)
+                    .setInterpolator(RenderPowerGovernor.resolveEnterInterpolator(curve))
+                    .start()
+            } else {
+                menuRoot.alpha = 1f
+                menuRoot.scaleX = 1f
+                menuRoot.scaleY = 1f
+                menuRoot.translationY = 0f
+            }
+            resetAutoClose()
+            AppLogger.d("Banner", "长按弹出跟随式快捷按钮栏 x=$targetX y=$targetY above=$placeAbove isMedia=${st.isMedia}")
+        }.onFailure { e ->
+            AppLogger.e("Banner", "跟随式快捷按钮栏 addView 失败", e)
+        }
+    }
+
+    private fun beginOverlayDrag(view: View) {
+        dismissQuickMenu()
+        if (!isUserDraggingOverlay) {
+            isUserDraggingOverlay = true
+            pendingLyricDuringDrag = null
+            seekBarResetAnimator?.cancel()
+            // 1. 不再强制 LAYER_TYPE_HARDWARE（避免歌词更新时销毁重建离屏 FBO 纹理导致卡顿），依赖 Android 12+ 原生 GPU RenderNode
+            // 2. 迷你态锁定当前 TextView 精确像素宽度，让拖拽期间歌词实时刷新走零 relayout / 零 Surface 重分配快路径
+            runCatching {
+                if (isCollapsedPill) {
+                    currentPillText?.let { tv ->
+                        val wNow = tv.width
+                        if (wNow > 0 && pillDragLockedTextWidthPx == 0) {
+                            pillDragLockedTextWidthPx = wNow
+                            pillDragSavedMaxWidthPx = tv.maxWidth
+                            tv.minWidth = wNow
+                            tv.maxWidth = wNow
+                            val tvLp = tv.layoutParams
+                            if (tvLp != null && tvLp.width != wNow) {
+                                tvLp.width = wNow
+                                tv.layoutParams = tvLp
+                            }
+                        }
+                    }
+                }
+                val ctxNow = hostAppContext
+                val wm = ctxNow?.getSystemService(WindowManager::class.java)
+                val lpNow = view.layoutParams as? WindowManager.LayoutParams
+                if (ctxNow != null && wm != null && lpNow != null && view.isAttachedToWindow) {
+                    RenderPowerGovernor.applyOverlayParamsLod(lpNow, ctxNow, RenderPowerGovernor.RenderLod.HIGH_FPS)
+                    wm.updateViewLayout(view, lpNow)
+                }
+            }
+        }
+    }
+
+    private fun endOverlayDrag(view: View) {
+        if (isUserDraggingOverlay) {
+            isUserDraggingOverlay = false
+            val unlockedPillWidth = pillDragLockedTextWidthPx > 0
+            if (unlockedPillWidth) {
+                pillDragLockedTextWidthPx = 0
+                runCatching {
+                    currentPillText?.let { tv ->
+                        tv.minWidth = 0
+                        tv.maxWidth = pillDragSavedMaxWidthPx
+                        val tvLp = tv.layoutParams
+                        if (tvLp != null && tvLp.width != ViewGroup.LayoutParams.WRAP_CONTENT) {
+                            tvLp.width = ViewGroup.LayoutParams.WRAP_CONTENT
+                            tv.layoutParams = tvLp
+                        }
+                        tv.requestLayout()
+                    }
+                }
+            }
+            val pending = pendingLyricDuringDrag
+            pendingLyricDuringDrag = null
+            val stNow = currentState
+            if (pending != null && stNow != null && !isDotMode && currentView != null && currentKey == pending.first) {
+                if (isCollapsedPill) {
+                    currentPillText?.text = buildPillTitle(stNow)
+                } else {
+                    currentDetailView?.text = pending.second
+                }
+            }
+            // 拖拽与惯性滑行结束后：交还系统 LTPO 刷新率（preferredRefreshRate = 0f）并合并一帧 VSync 同步最新宽度
+            runCatching {
+                val ctxNow = hostAppContext
+                val wm = ctxNow?.getSystemService(WindowManager::class.java)
+                val lpNow = view.layoutParams as? WindowManager.LayoutParams
+                if (ctxNow != null && wm != null && lpNow != null && view.isAttachedToWindow) {
+                    RenderPowerGovernor.applyOverlayParamsLod(lpNow, ctxNow, RenderPowerGovernor.RenderLod.IDLE_LOW_POWER)
+                    if (unlockedPillWidth || pending != null) {
+                        view.requestLayout()
+                        Choreographer.getInstance().postFrameCallback {
+                            if (view.isAttachedToWindow && !isUserDraggingOverlay) {
+                                runCatching { wm.updateViewLayout(view, lpNow) }
+                            }
+                        }
+                    } else {
+                        wm.updateViewLayout(view, lpNow)
+                    }
+                }
+            }
+        }
+    }
+
     private class SwipeableOverlayLayout(
         private val ctx: Context,
-        private val isPill: Boolean
+        private val isPill: Boolean,
+        private val isDot: Boolean = false
     ) : LinearLayout(ctx) {
         private val touchSlop = ViewConfiguration.get(ctx).scaledTouchSlop
-        private val swipeThresholdPx = maxOf(touchSlop * 2.2f, dp(ctx, 24f).toFloat())
-        private val buttonSwipeThresholdPx = maxOf(touchSlop * 3.5f, dp(ctx, 42f).toFloat())
+        private val swipeThresholdPx = maxOf(touchSlop * 1.8f, dp(ctx, 18f).toFloat())
+        private val buttonSwipeThresholdPx = maxOf(touchSlop * 3.0f, dp(ctx, 34f).toFloat())
         private var downRawX = 0f
         private var downRawY = 0f
-        private var isSwiping = false
+        private var initLpX = 0
+        private var initLpY = 0
+        // 0 = none, 1 = horizontal swipe, 2 = vertical (upward->dot/dismiss), 3 = pill/dot free drag, 4 = edge-dot slide-out
+        private var dragMode = 0
+        private var movedBeyondSlop = false
         private var startedOnBtn = false
+        private var lastDragIpcElapsedMs = 0L
+        private var pendingDragX = 0
+        private var pendingDragY = 0
+        private var hasPendingDragFrame = false
+        private var vsyncDragScheduled = false
+        private var cachedWm: WindowManager? = null
+        private var dragScreenW = 1080
+        private var dragScreenH = 2400
+        private var dragMinTopY = 0
+        private var dragMaxTopY = 1800
+        private var dragMaxOffsetX = 480
+        private var velocityTracker: VelocityTracker? = null
+        private var isInertialGliding = false
+        private var glideX = 0f
+        private var glideY = 0f
+        private var glideVx = 0f
+        private var glideVy = 0f
+        private var glideLastFrameNs = 0L
+
+        private val vsyncDragCallback = Choreographer.FrameCallback {
+            vsyncDragScheduled = false
+            if (!hasPendingDragFrame || !isAttachedToWindow) return@FrameCallback
+            hasPendingDragFrame = false
+            val wm = cachedWm ?: ctx.getSystemService(WindowManager::class.java) ?: return@FrameCallback
+            val lp = layoutParams as? WindowManager.LayoutParams ?: return@FrameCallback
+            if (lp.x != pendingDragX || lp.y != pendingDragY) {
+                lp.x = pendingDragX
+                lp.y = pendingDragY
+                runCatching { wm.updateViewLayout(this, lp) }
+            }
+        }
+
+        private val inertialGlideCallback = object : Choreographer.FrameCallback {
+            override fun doFrame(frameTimeNanos: Long) {
+                if (!isInertialGliding || !isAttachedToWindow) {
+                    isInertialGliding = false
+                    return
+                }
+                val wm = cachedWm ?: ctx.getSystemService(WindowManager::class.java)
+                val lp = layoutParams as? WindowManager.LayoutParams
+                if (wm == null || lp == null) {
+                    isInertialGliding = false
+                    endOverlayDrag(this@SwipeableOverlayLayout)
+                    return
+                }
+                val dt = if (glideLastFrameNs == 0L) 0.008f else ((frameTimeNanos - glideLastFrameNs) / 1_000_000_000f).coerceIn(0.001f, 0.033f)
+                glideLastFrameNs = frameTimeNanos
+
+                // 苹果风指数阻尼惯性滑行：高初速丝滑延展，触边柔和收束，120Hz 满帧跟手
+                val decay = exp(-dt * 8.2f)
+                glideVx *= decay
+                glideVy *= decay
+
+                var nextX = glideX + glideVx * dt
+                var nextY = glideY + glideVy * dt
+
+                if (isDot && edgeDockSide != 0) {
+                    nextX = lp.x.toFloat()
+                    glideVx = 0f
+                } else {
+                    val minX = -dragMaxOffsetX.toFloat()
+                    val maxX = dragMaxOffsetX.toFloat()
+                    if (nextX <= minX) {
+                        nextX = minX
+                        glideVx = 0f
+                    } else if (nextX >= maxX) {
+                        nextX = maxX
+                        glideVx = 0f
+                    }
+                }
+                val minY = dragMinTopY.toFloat()
+                val maxY = dragMaxTopY.toFloat()
+                if (nextY <= minY) {
+                    nextY = minY
+                    glideVy = 0f
+                } else if (nextY >= maxY) {
+                    nextY = maxY
+                    glideVy = 0f
+                }
+
+                glideX = nextX
+                glideY = nextY
+                val ix = nextX.toInt()
+                val iy = nextY.toInt()
+                if (lp.x != ix || lp.y != iy) {
+                    lp.x = ix
+                    lp.y = iy
+                    if (isDot && edgeDockSide != 0) lastDotY = iy
+                    runCatching { wm.updateViewLayout(this@SwipeableOverlayLayout, lp) }
+                }
+
+                if (hypot(glideVx.toDouble(), glideVy.toDouble()) < 32.0) {
+                    isInertialGliding = false
+                    finishPillDragSettle(wm, lp)
+                } else {
+                    Choreographer.getInstance().postFrameCallback(this)
+                }
+            }
+        }
+
+        private fun cancelInertialGlide() {
+            if (isInertialGliding) {
+                isInertialGliding = false
+                runCatching { Choreographer.getInstance().removeFrameCallback(inertialGlideCallback) }
+            }
+        }
+
+        private fun startInertialGlide(startX: Float, startY: Float, vx: Float, vy: Float) {
+            cancelInertialGlide()
+            isInertialGliding = true
+            glideX = startX
+            glideY = startY
+            glideVx = vx
+            glideVy = vy
+            glideLastFrameNs = 0L
+            Choreographer.getInstance().postFrameCallback(inertialGlideCallback)
+        }
+
+        private fun finishPillDragSettle(wm: WindowManager, lp: WindowManager.LayoutParams) {
+            val stNow = currentState
+            val curve = activeCurve()
+            val linearCurve = RenderPowerGovernor.isLinearCurve(curve)
+            val snapMs = SystemPropertyProfile.scaledAnimDurationMs(ctx, if (linearCurve) 150L else 210L)
+            endOverlayDrag(this)
+            if (stNow == null || !isAttachedToWindow) return
+            val edgeMargin = dp(ctx, 34f)
+            if (isDot && edgeDockSide != 0) {
+                lastDotY = lp.y
+                animate().scaleX(1f).scaleY(1f).alpha(0.88f)
+                    .setDuration(snapMs.coerceAtLeast(1L))
+                    .setInterpolator(RenderPowerGovernor.resolveSnapBackInterpolator(curve))
+                    .start()
+                return
+            }
+            val centerX = dragScreenW / 2 + lp.x
+            val leftEdgeDist = centerX - width / 2
+            val rightEdgeDist = dragScreenW - (centerX + width / 2)
+            when {
+                leftEdgeDist <= edgeMargin -> {
+                    renderFloatingDot(ctx, stNow, dockSide = -1, customY = lp.y)
+                }
+                rightEdgeDist <= edgeMargin -> {
+                    renderFloatingDot(ctx, stNow, dockSide = 1, customY = lp.y)
+                }
+                else -> {
+                    val deltaY = (lp.y - dragMinTopY).coerceIn(-120, 600)
+                    val deltaX = lp.x.coerceIn(-480, 480)
+                    if (isPill) {
+                        val updatedCfg = stNow.config.copy(
+                            universalPillOffsetXPx = deltaX,
+                            universalPillOffsetYPx = deltaY
+                        )
+                        currentState = currentState?.copy(config = updatedCfg)
+                        // 异步落盘，彻底消除松手瞬间主线程 SharedPreferences 写入卡顿
+                        val appCtx = ctx.applicationContext
+                        SoCThreadPools.monitorIoExecutor.execute {
+                            runCatching {
+                                val prefs = com.app.magiccapsule.data.CapsulePrefs(appCtx)
+                                prefs.save(
+                                    prefs.load().copy(
+                                        universalPillOffsetXPx = deltaX,
+                                        universalPillOffsetYPx = deltaY
+                                    )
+                                )
+                            }
+                        }
+                    }
+                    animate().scaleX(1f).scaleY(1f).alpha(1f)
+                        .setDuration(snapMs.coerceAtLeast(1L))
+                        .setInterpolator(RenderPowerGovernor.resolveSnapBackInterpolator(curve))
+                        .start()
+                }
+            }
+        }
+
+        private fun recycleVelocityTracker() {
+            velocityTracker?.recycle()
+            velocityTracker = null
+        }
+
+        override fun onDetachedFromWindow() {
+            cancelInertialGlide()
+            if (vsyncDragScheduled) {
+                vsyncDragScheduled = false
+                runCatching { Choreographer.getInstance().removeFrameCallback(vsyncDragCallback) }
+            }
+            recycleVelocityTracker()
+            super.onDetachedFromWindow()
+        }
+
+        private fun scheduleVsyncDragCommit() {
+            if (!vsyncDragScheduled) {
+                vsyncDragScheduled = true
+                Choreographer.getInstance().postFrameCallback(vsyncDragCallback)
+            }
+        }
+        private var longPressTriggered = false
+        private fun isGuardLocked(): Boolean =
+            currentState?.config?.pillLockMode == CapsuleConfig.PILL_LOCK_GUARD
+
+        private var tapCount = 0
+        private var lastTapUpElapsedMs = 0L
+        private val singleTapCommitRunnable = Runnable {
+            tapCount = 0
+            if (isAttachedToWindow && !isGuardLocked() && !longPressTriggered) {
+                performClick()
+            }
+        }
+
+        private val pillLongPressRunnable = Runnable {
+            if ((isPill || isDot) && !movedBeyondSlop && dragMode == 0 && isAttachedToWindow) {
+                longPressTriggered = true
+                tapCount = 0
+                mainHandler.removeCallbacks(singleTapCommitRunnable)
+                runCatching { performHapticFeedback(HapticFeedbackConstants.LONG_PRESS) }
+                if (isGuardLocked()) {
+                    // 长按 550ms 一键解锁（不修改 scaleX/scaleY，防止 SurfaceFlinger 缓存偏移导致歌词错位）
+                    setPillLockMode(ctx, CapsuleConfig.PILL_LOCK_NONE)
+                } else {
+                    // 长按 550ms 一键上防误触锁（不再与快捷菜单冲突）
+                    dismissQuickMenu()
+                    setPillLockMode(ctx, CapsuleConfig.PILL_LOCK_GUARD)
+                }
+            }
+        }
+
+        private fun activeCurve(): String =
+            currentState?.config?.bannerAnimationCurve ?: CapsuleConfig.ANIM_CURVE_NONLINEAR_SPRING
 
         private fun isInsideBtn(v: View, rawX: Float, rawY: Float): Boolean {
             if (v.tag == "banner_action_btn" && v.visibility == View.VISIBLE) {
@@ -1559,89 +3034,428 @@ object UniversalBannerHost {
             return false
         }
 
+        private fun captureInitialLayoutCoords() {
+            val lp = layoutParams as? WindowManager.LayoutParams
+            initLpX = lp?.x ?: 0
+            initLpY = lp?.y ?: 0
+            val wm = cachedWm ?: ctx.getSystemService(WindowManager::class.java)?.also { cachedWm = it }
+            if (wm != null) {
+                val bounds = wm.currentWindowMetrics.bounds
+                dragScreenW = bounds.width().coerceAtLeast(320)
+                dragScreenH = bounds.height().coerceAtLeast(480)
+                dragMinTopY = getSafeTopOffsetPx(ctx, wm)
+                dragMaxTopY = (dragScreenH - height - dp(ctx, 24f)).coerceAtLeast(dragMinTopY)
+                dragMaxOffsetX = (dragScreenW / 2 - width / 2).coerceAtLeast(60)
+            }
+        }
+
         override fun onInterceptTouchEvent(ev: MotionEvent): Boolean {
             when (ev.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
+                    cancelInertialGlide()
+                    recycleVelocityTracker()
+                    velocityTracker = VelocityTracker.obtain().apply {
+                        val copy = MotionEvent.obtain(ev)
+                        copy.setLocation(ev.rawX, ev.rawY)
+                        addMovement(copy)
+                        copy.recycle()
+                    }
                     downRawX = ev.rawX
                     downRawY = ev.rawY
-                    isSwiping = false
+                    dragMode = 0
+                    movedBeyondSlop = false
                     startedOnBtn = isInsideBtn(this, ev.rawX, ev.rawY)
+                    captureInitialLayoutCoords()
                 }
                 MotionEvent.ACTION_MOVE -> {
+                    velocityTracker?.let { vt ->
+                        val copy = MotionEvent.obtain(ev)
+                        copy.setLocation(ev.rawX, ev.rawY)
+                        vt.addMovement(copy)
+                        copy.recycle()
+                    }
                     val dx = ev.rawX - downRawX
                     val dy = ev.rawY - downRawY
+                    if (abs(dx) > touchSlop || abs(dy) > touchSlop) {
+                        movedBeyondSlop = true
+                        mainHandler.removeCallbacks(pillLongPressRunnable)
+                    }
                     val th = if (startedOnBtn) buttonSwipeThresholdPx else swipeThresholdPx
-                    if (abs(dx) > th && abs(dx) > abs(dy) * 1.6f) {
-                        isSwiping = true
-                        mainHandler.removeCallbacks(autoCollapseOrDismissRunnable)
-                        return true
+                    if (isDot || isPill) {
+                        if (abs(dx) > touchSlop * 1.3f || abs(dy) > touchSlop * 1.3f) {
+                            val nextMode = resolveCompactDragMode(dx, dy)
+                            if (nextMode != 0) {
+                                dragMode = nextMode
+                                mainHandler.removeCallbacks(autoCollapseOrDismissRunnable)
+                                return true
+                            }
+                        }
+                    } else {
+                        if (abs(dx) > th && abs(dx) >= abs(dy) * 1.25f) {
+                            dragMode = 1
+                            mainHandler.removeCallbacks(autoCollapseOrDismissRunnable)
+                            return true
+                        }
+                        if (abs(dy) > th && abs(dy) > abs(dx) * 1.15f) {
+                            dragMode = 2
+                            mainHandler.removeCallbacks(autoCollapseOrDismissRunnable)
+                            return true
+                        }
                     }
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                    isSwiping = false
+                    dragMode = 0
                     startedOnBtn = false
                 }
             }
             return super.onInterceptTouchEvent(ev)
         }
 
+        private fun isPositionLocked(): Boolean =
+            currentState?.config?.lockUniversalPillPosition == true
+
+        private fun resolveCompactDragMode(dx: Float, dy: Float): Int {
+            if (isGuardLocked()) return 0
+            if (isDot) {
+                // 边缘停靠小圆点：向屏幕内侧横向滑出 -> 直接展开；上下拖动 -> 沿边缘移动
+                if (edgeDockSide == -1 && dx > touchSlop * 2.0f && abs(dx) > abs(dy) * 1.6f) return 4
+                if (edgeDockSide == 1 && dx < -touchSlop * 2.0f && abs(dx) > abs(dy) * 1.6f) return 4
+                // 顶部悬浮小圆点：明显下拉 -> 展开卡片
+                if (edgeDockSide == 0 && dy > touchSlop * 1.8f && abs(dy) > abs(dx) * 1.4f) return 4
+            }
+            if (isPositionLocked()) return 0
+            return 3
+        }
+
         override fun performClick(): Boolean = super.performClick()
 
         override fun onTouchEvent(ev: MotionEvent): Boolean {
+            val curve = activeCurve()
+            val linearCurve = RenderPowerGovernor.isLinearCurve(curve)
             when (ev.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
                     downRawX = ev.rawX
                     downRawY = ev.rawY
-                    isSwiping = false
-                    alpha = 0.92f
+                    dragMode = 0
+                    movedBeyondSlop = false
+                    longPressTriggered = false
+                    mainHandler.removeCallbacks(pillLongPressRunnable)
+                    if (isPill || isDot) {
+                        mainHandler.postDelayed(pillLongPressRunnable, PILL_LONG_PRESS_LOCK_MS)
+                    }
+                    captureInitialLayoutCoords()
+                    if (!linearCurve && !isGuardLocked()) {
+                        animate().scaleX(0.96f).scaleY(0.96f).setDuration(80L).start()
+                    }
+                    if (!isGuardLocked()) alpha = 0.94f
                     return true
                 }
                 MotionEvent.ACTION_MOVE -> {
                     val dx = ev.rawX - downRawX
                     val dy = ev.rawY - downRawY
-                    if (!isSwiping && abs(dx) > swipeThresholdPx && abs(dx) > abs(dy) * 1.5f) {
-                        isSwiping = true
-                        mainHandler.removeCallbacks(autoCollapseOrDismissRunnable)
+                    if (abs(dx) > touchSlop || abs(dy) > touchSlop) {
+                        movedBeyondSlop = true
+                        mainHandler.removeCallbacks(pillLongPressRunnable)
                     }
-                    if (isSwiping) {
-                        translationX = dx
-                        val w = width.coerceAtLeast(1).toFloat()
-                        alpha = (1f - abs(dx) / (w * 0.85f)).coerceIn(0.15f, 1f)
-                        return true
-                    }
-                }
-                MotionEvent.ACTION_UP -> {
-                    alpha = 1f
-                    if (isSwiping) {
-                        val dx = ev.rawX - downRawX
-                        val w = width.coerceAtLeast(1).toFloat()
-                        if (abs(dx) > w * 0.28f) {
-                            val targetX = if (dx > 0f) w * 1.15f else -w * 1.15f
-                            animate().translationX(targetX).alpha(0f).setDuration(150L)
-                                .setInterpolator(AccelerateInterpolator())
-                                .withEndAction { finishCurrentBannerOrResumeInterrupt() }.start()
+                    if (dragMode == 0) {
+                        if (isDot || isPill) {
+                            if (abs(dx) > touchSlop * 1.3f || abs(dy) > touchSlop * 1.3f) {
+                                dragMode = resolveCompactDragMode(dx, dy)
+                                mainHandler.removeCallbacks(autoCollapseOrDismissRunnable)
+                            }
                         } else {
-                            animate().translationX(0f).alpha(1f).setDuration(170L)
-                                .setInterpolator(DecelerateInterpolator()).start()
-                            if (!isPill) {
-                                mainHandler.postDelayed(autoCollapseOrDismissRunnable, currentDurationMs)
+                            if (abs(dx) > swipeThresholdPx && abs(dx) >= abs(dy) * 1.25f) {
+                                dragMode = 1
+                                mainHandler.removeCallbacks(autoCollapseOrDismissRunnable)
+                            } else if (abs(dy) > swipeThresholdPx && abs(dy) > abs(dx) * 1.15f) {
+                                dragMode = 2
+                                mainHandler.removeCallbacks(autoCollapseOrDismissRunnable)
                             }
                         }
-                        isSwiping = false
-                        return true
-                    } else {
-                        performClick()
-                        return true
+                    }
+                    when (dragMode) {
+                        1 -> {
+                            beginOverlayDrag(this)
+                            translationX = dx
+                            val w = width.coerceAtLeast(1).toFloat()
+                            alpha = (1f - abs(dx) / (w * 0.85f)).coerceIn(0.15f, 1f)
+                            return true
+                        }
+                        2 -> {
+                            beginOverlayDrag(this)
+                            if (dy < 0f) {
+                                translationY = dy
+                                val h = height.coerceAtLeast(dp(ctx, 72f)).toFloat()
+                                val ratio = (abs(dy) / (h * 1.15f)).coerceIn(0f, 1f)
+                                alpha = (1f - ratio * 0.65f).coerceIn(0.28f, 1f)
+                                if (!linearCurve) {
+                                    val sc = (1f - ratio * 0.14f).coerceIn(0.84f, 1f)
+                                    scaleX = sc
+                                    scaleY = sc
+                                }
+                            } else {
+                                translationY = dy * 0.22f
+                            }
+                            return true
+                        }
+                        4 -> {
+                            beginOverlayDrag(this)
+                            // 边缘小圆点向内侧滑出 / 顶部圆点下拉跟手预览
+                            if (edgeDockSide == -1) translationX = dx.coerceIn(0f, dp(ctx, 64f).toFloat())
+                            else if (edgeDockSide == 1) translationX = dx.coerceIn(-dp(ctx, 64f).toFloat(), 0f)
+                            else translationY = dy.coerceIn(0f, dp(ctx, 56f).toFloat())
+                            alpha = 1f
+                            return true
+                        }
+                        3 -> {
+                            beginOverlayDrag(this)
+                            val lp = layoutParams as? WindowManager.LayoutParams
+                            if (lp != null && isAttachedToWindow) {
+                                if (isDot && edgeDockSide != 0) {
+                                    pendingDragX = lp.x
+                                    pendingDragY = (initLpY + dy.toInt()).coerceIn(dragMinTopY, dragMaxTopY)
+                                    lastDotY = pendingDragY
+                                } else {
+                                    pendingDragX = (initLpX + dx.toInt()).coerceIn(-dragMaxOffsetX, dragMaxOffsetX)
+                                    pendingDragY = (initLpY + dy.toInt()).coerceIn(dragMinTopY, dragMaxTopY)
+                                }
+                                hasPendingDragFrame = true
+                                scheduleVsyncDragCommit()
+                            }
+                            return true
+                        }
+                    }
+                    return true
+                }
+                MotionEvent.ACTION_UP -> {
+                    mainHandler.removeCallbacks(pillLongPressRunnable)
+                    val dx = ev.rawX - downRawX
+                    val dy = ev.rawY - downRawY
+                    var releaseVx = 0f
+                    var releaseVy = 0f
+                    velocityTracker?.let { vt ->
+                        val copy = MotionEvent.obtain(ev)
+                        copy.setLocation(ev.rawX, ev.rawY)
+                        vt.addMovement(copy)
+                        copy.recycle()
+                        vt.computeCurrentVelocity(1000, 4800f)
+                        releaseVx = vt.xVelocity
+                        releaseVy = vt.yVelocity
+                    }
+                    recycleVelocityTracker()
+                    if (dragMode == 3) {
+                        val wmUp = cachedWm ?: ctx.getSystemService(WindowManager::class.java)
+                        val lpUp = layoutParams as? WindowManager.LayoutParams
+                        if (wmUp != null && lpUp != null && isAttachedToWindow) {
+                            if (isDot && edgeDockSide != 0) {
+                                lpUp.y = (initLpY + dy.toInt()).coerceIn(dragMinTopY, dragMaxTopY)
+                                lastDotY = lpUp.y
+                            } else {
+                                lpUp.x = (initLpX + dx.toInt()).coerceIn(-dragMaxOffsetX, dragMaxOffsetX)
+                                lpUp.y = (initLpY + dy.toInt()).coerceIn(dragMinTopY, dragMaxTopY)
+                            }
+                            runCatching { wmUp.updateViewLayout(this, lpUp) }
+                            val effVx = if (isDot && edgeDockSide != 0) 0f else releaseVx
+                            val effVy = releaseVy
+                            val speed = hypot(effVx.toDouble(), effVy.toDouble())
+                            if (!linearCurve && speed > 220.0) {
+                                // 进入 120Hz 苹果风指数阻尼惯性滑行（期间保持高刷与锁定宽度，歌词照常刷新 0 卡顿）
+                                dragMode = 0
+                                startInertialGlide(lpUp.x.toFloat(), lpUp.y.toFloat(), effVx, effVy)
+                                return true
+                            }
+                            dragMode = 0
+                            finishPillDragSettle(wmUp, lpUp)
+                            return true
+                        }
+                    }
+                    endOverlayDrag(this)
+                    val exitMs = SystemPropertyProfile.scaledAnimDurationMs(ctx, if (linearCurve) 150L else 185L)
+                    val snapMs = SystemPropertyProfile.scaledAnimDurationMs(ctx, if (linearCurve) 160L else 230L)
+                    when (dragMode) {
+                        1 -> {
+                            val w = width.coerceAtLeast(1).toFloat()
+                            if (abs(dx) > w * 0.26f) {
+                                val targetX = if (dx > 0f) w * 1.15f else -w * 1.15f
+                                animate().translationX(targetX).alpha(0f)
+                                    .setDuration(exitMs.coerceAtLeast(1L))
+                                    .setInterpolator(RenderPowerGovernor.resolveExitInterpolator(curve))
+                                    .withEndAction { finishCurrentBannerOrResumeInterrupt() }.start()
+                            } else {
+                                snapBack(snapMs, curve)
+                            }
+                            dragMode = 0
+                            return true
+                        }
+                        2 -> {
+                            val h = height.coerceAtLeast(dp(ctx, 72f)).toFloat()
+                            val dismissThreshold = maxOf(h * 0.26f, dp(ctx, 32f).toFloat())
+                            val stNow = currentState
+                            if (dy < -dismissThreshold) {
+                                val shrinkToDot = stNow != null && (stNow.isMedia || stNow.collapsibleToPill)
+                                val targetY = if (shrinkToDot) -dp(ctx, 28f).toFloat() else -(h + dp(ctx, 44f).toFloat())
+                                val anim = animate().translationY(targetY).alpha(0f)
+                                    .setDuration(exitMs.coerceAtLeast(1L))
+                                    .setInterpolator(RenderPowerGovernor.resolveExitInterpolator(curve))
+                                if (!linearCurve) {
+                                    anim.scaleX(if (shrinkToDot) 0.55f else 0.92f)
+                                        .scaleY(if (shrinkToDot) 0.55f else 0.92f)
+                                }
+                                anim.withEndAction {
+                                    if (shrinkToDot && stNow != null) {
+                                        // 上滑收起为悬浮小圆点，彻底避免销毁媒体拦截或反复弹窗冲突
+                                        renderFloatingDot(ctx, stNow, dockSide = 0)
+                                    } else {
+                                        finishCurrentBannerOrResumeInterrupt()
+                                    }
+                                }.start()
+                            } else {
+                                snapBack(snapMs, curve)
+                            }
+                            dragMode = 0
+                            return true
+                        }
+                        4 -> {
+                            // 边缘小圆点向内滑出 / 顶部圆点下拉 -> 展开卡片
+                            val slideOutOk = when (edgeDockSide) {
+                                -1 -> dx > dp(ctx, 38f)
+                                1 -> dx < -dp(ctx, 38f)
+                                else -> dy > dp(ctx, 34f)
+                            }
+                            if (slideOutOk) {
+                                currentState?.let {
+                    mediaPreferCollapsedPill = false
+                    mediaPreferDotMode = false
+                    renderExpandedBanner(ctx, it)
+                }
+                            } else {
+                                snapBack(snapMs, curve)
+                            }
+                            dragMode = 0
+                            return true
+                        }
+                        3 -> {
+                            val lp = layoutParams as? WindowManager.LayoutParams
+                            val wm = ctx.getSystemService(WindowManager::class.java)
+                            val stNow = currentState
+                            if (lp != null && wm != null && stNow != null) {
+                                val bounds = wm.currentWindowMetrics.bounds
+                                val screenW = bounds.width()
+                                val edgeMargin = dp(ctx, 34f)
+                                if (isDot && edgeDockSide != 0) {
+                                    // 贴边小圆点已记忆最新垂直高度，轻弹回位
+                                    lastDotY = lp.y
+                                    animate().scaleX(1f).scaleY(1f).alpha(0.88f)
+                                        .setDuration(snapMs.coerceAtLeast(1L))
+                                        .setInterpolator(RenderPowerGovernor.resolveSnapBackInterpolator(curve))
+                                        .start()
+                                } else {
+                                    val centerX = screenW / 2 + lp.x
+                                    val leftEdgeDist = centerX - width / 2
+                                    val rightEdgeDist = screenW - (centerX + width / 2)
+                                    when {
+                                        leftEdgeDist <= edgeMargin -> {
+                                            // 拖到左边缘：自动吸附停靠为左侧贴边小圆点
+                                            renderFloatingDot(ctx, stNow, dockSide = -1, customY = lp.y)
+                                        }
+                                        rightEdgeDist <= edgeMargin -> {
+                                            // 拖到右边缘：自动吸附停靠为右侧贴边小圆点
+                                            renderFloatingDot(ctx, stNow, dockSide = 1, customY = lp.y)
+                                        }
+                                        else -> {
+                                            val safeTop = getSafeTopOffsetPx(ctx, wm)
+                                            val deltaY = (lp.y - safeTop).coerceIn(-120, 600)
+                                            val deltaX = lp.x.coerceIn(-480, 480)
+                                            if (isPill) {
+                                                runCatching {
+                                                    val prefs = com.app.magiccapsule.data.CapsulePrefs(ctx)
+                                                    val updatedCfg = prefs.load().copy(
+                                                        universalPillOffsetXPx = deltaX,
+                                                        universalPillOffsetYPx = deltaY
+                                                    )
+                                                    prefs.save(updatedCfg)
+                                                    currentState = currentState?.copy(config = updatedCfg)
+                                                }
+                                            }
+                                            animate().scaleX(1f).scaleY(1f).alpha(1f)
+                                                .setDuration(snapMs.coerceAtLeast(1L))
+                                                .setInterpolator(RenderPowerGovernor.resolveSnapBackInterpolator(curve))
+                                                .start()
+                                        }
+                                    }
+                                }
+                            }
+                            dragMode = 0
+                            return true
+                        }
+                        else -> {
+                            mainHandler.removeCallbacks(pillLongPressRunnable)
+                            alpha = if (isDot && edgeDockSide != 0) 0.88f else 1f
+                            animate().scaleX(1f).scaleY(1f).setDuration(90L).start()
+                            if (!movedBeyondSlop && !longPressTriggered && !isGuardLocked()) {
+                                if (isPill || isDot) {
+                                    val nowTap = SystemClock.elapsedRealtime()
+                                    if (tapCount >= 1 && (nowTap - lastTapUpElapsedMs) <= PILL_DOUBLE_TAP_WINDOW_MS) {
+                                        // 连续点击（双击）：唤出跟随式快捷菜单，彻底与长按上/解锁解耦
+                                        mainHandler.removeCallbacks(singleTapCommitRunnable)
+                                        tapCount = 0
+                                        lastTapUpElapsedMs = 0L
+                                        runCatching { performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY) }
+                                        val loc = IntArray(2)
+                                        getLocationOnScreen(loc)
+                                        val centerX = loc[0] + width / 2
+                                        val topY = loc[1]
+                                        val bottomY = loc[1] + height
+                                        currentState?.let { st ->
+                                            showPillQuickMenu(ctx, st, centerX, topY, bottomY)
+                                        }
+                                    } else {
+                                        tapCount = 1
+                                        lastTapUpElapsedMs = nowTap
+                                        mainHandler.removeCallbacks(singleTapCommitRunnable)
+                                        mainHandler.postDelayed(singleTapCommitRunnable, PILL_DOUBLE_TAP_WINDOW_MS)
+                                    }
+                                } else {
+                                    performClick()
+                                }
+                            }
+                            longPressTriggered = false
+                            return true
+                        }
                     }
                 }
                 MotionEvent.ACTION_CANCEL -> {
-                    alpha = 1f
-                    translationX = 0f
-                    isSwiping = false
+                    cancelInertialGlide()
+                    recycleVelocityTracker()
+                    mainHandler.removeCallbacks(pillLongPressRunnable)
+                    mainHandler.removeCallbacks(singleTapCommitRunnable)
+                    tapCount = 0
+                    longPressTriggered = false
+                    endOverlayDrag(this)
+                    val snapMs = SystemPropertyProfile.scaledAnimDurationMs(ctx, if (linearCurve) 150L else 210L)
+                    snapBack(snapMs, curve)
+                    dragMode = 0
+                    movedBeyondSlop = false
                     return true
                 }
             }
             return super.onTouchEvent(ev)
+        }
+
+        private fun snapBack(durationMs: Long, curve: String) {
+            animate()
+                .translationX(0f)
+                .translationY(0f)
+                .scaleX(1f)
+                .scaleY(1f)
+                .alpha(if (isDot && edgeDockSide != 0) 0.88f else 1f)
+                .setDuration(durationMs.coerceAtLeast(1L))
+                .setInterpolator(RenderPowerGovernor.resolveSnapBackInterpolator(curve))
+                .start()
+            if (!isPill && !isDot) {
+                mainHandler.removeCallbacks(autoCollapseOrDismissRunnable)
+                mainHandler.postDelayed(autoCollapseOrDismissRunnable, currentDurationMs)
+            }
         }
     }
 }

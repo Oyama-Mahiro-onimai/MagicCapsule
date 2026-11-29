@@ -133,7 +133,11 @@ class MainActivity : ComponentActivity() {
             } else {
                 dynamicLightColorScheme(this)
             }
-            MaterialTheme(colorScheme = colorScheme) {
+            MaterialTheme(
+                colorScheme = colorScheme,
+                shapes = ExpressiveShapes,
+                typography = ExpressiveTypography
+            ) {
                 CapsuleAppRoot()
             }
         }
@@ -417,44 +421,22 @@ fun CapsuleAppRoot(vm: CapsuleViewModel = viewModel()) {
     }
 
     Scaffold(
+        containerColor = MaterialTheme.colorScheme.surfaceContainerLowest,
         contentWindowInsets = WindowInsets.systemBars,
         topBar = {
-            TopAppBar(
-                title = { Text(topBarTitle) },
-                navigationIcon = {
-                    if (activeSubPage != null) {
-                        IconButton(onClick = { activeSubPage = null }) {
-                            Icon(
-                                painter = painterResource(id = R.drawable.ic_px_arrow_back),
-                                contentDescription = "返回",
-                                modifier = Modifier.size(22.dp)
-                            )
-                        }
-                    }
-                }
+            M3ExpressiveTopAppBar(
+                title = topBarTitle,
+                isSubPage = activeSubPage != null,
+                badgeText = if (activeSubPage == null && currentTab == MainTab.HOME) "M3 Expressive" else null,
+                onBack = { activeSubPage = null }
             )
         },
         bottomBar = {
             if (activeSubPage == null) {
-                NavigationBar {
-                    MainTab.entries.forEach { tab ->
-                        val selected = currentTab == tab
-                        NavigationBarItem(
-                            selected = selected,
-                            onClick = { currentTab = tab },
-                            icon = {
-                                Icon(
-                                    painter = painterResource(
-                                        id = if (selected) tab.selectedIconRes else tab.iconRes
-                                    ),
-                                    contentDescription = tab.title,
-                                    modifier = Modifier.size(22.dp)
-                                )
-                            },
-                            label = { Text(tab.title) }
-                        )
-                    }
-                }
+                M3ExpressiveFloatingNavBar(
+                    currentTab = currentTab,
+                    onSelectTab = { currentTab = it }
+                )
             }
         }
     ) { innerPadding ->
@@ -1308,6 +1290,69 @@ private fun NotificationsTabContent(
                             onCheckedChange = { c -> onUpdateConfig(true) { it.copy(showMediaMetadataLyricInCapsule = c) } }
                         )
                     }
+                    if (config.showMediaMetadataLyricInCapsule) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                                Text("自定义 LRC 歌词词库", style = MaterialTheme.typography.bodySmall)
+                                Text(
+                                    if (config.customLrcSourceEnabled) {
+                                        "仅从下方勾选的词库拉取歌词（并按实时延迟自动排序）"
+                                    } else {
+                                        "自动模式：根据当前网络测速在 5 大词库间智能优选"
+                                    },
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Switch(
+                                checked = config.customLrcSourceEnabled,
+                                onCheckedChange = { c ->
+                                    onUpdateConfig(true) { it.copy(customLrcSourceEnabled = c) }
+                                }
+                            )
+                        }
+                        if (config.customLrcSourceEnabled) {
+                            val sourceOptions = listOf(
+                                com.app.magiccapsule.service.LrcNetworkRouteManager.SRC_KUGOU to "酷狗",
+                                com.app.magiccapsule.service.LrcNetworkRouteManager.SRC_NETEASE to "网易云",
+                                com.app.magiccapsule.service.LrcNetworkRouteManager.SRC_QQMUSIC to "QQ音乐",
+                                com.app.magiccapsule.service.LrcNetworkRouteManager.SRC_LRCAPI to "LrcApi",
+                                com.app.magiccapsule.service.LrcNetworkRouteManager.SRC_LRCLIB to "LRCLIB"
+                            )
+                            val row1 = sourceOptions.take(3)
+                            val row2 = sourceOptions.drop(3)
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                listOf(row1, row2).forEach { chunk ->
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        chunk.forEach { (srcId, label) ->
+                                            val selected = srcId in config.selectedLrcSources
+                                            FilterChip(
+                                                selected = selected,
+                                                onClick = {
+                                                    val nextSet = config.selectedLrcSources.toMutableSet()
+                                                    if (selected) {
+                                                        if (nextSet.size > 1) nextSet.remove(srcId)
+                                                    } else {
+                                                        nextSet.add(srcId)
+                                                    }
+                                                    onUpdateConfig(true) { it.copy(selectedLrcSources = nextSet) }
+                                                },
+                                                label = { Text(label, maxLines = 1) },
+                                                modifier = Modifier.weight(1f)
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
                 // 多地图 Web API 胶囊导航卡片（独立 Composable 边界 + 叶子状态订阅，零父树重组）
@@ -1558,6 +1603,72 @@ private fun AppearanceTabContent(
                     Switch(
                         checked = config.renderOwnNotificationButtons,
                         onCheckedChange = { c -> onUpdateConfig(true) { it.copy(renderOwnNotificationButtons = c) } }
+                    )
+                }
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text("横幅与悬浮胶囊动画曲线", style = MaterialTheme.typography.bodyMedium)
+                    Text(
+                        text = "支持上滑/左右滑动关闭（防误触跳转）及迷你胶囊自由拖拽；可自由切换非线性弹簧、非线性缓出或标准线性匀速动画",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        CapsuleConfig.ALL_ANIMATION_CURVES.forEach { (curveKey, label) ->
+                            FilterChip(
+                                selected = config.bannerAnimationCurve == curveKey,
+                                onClick = { onUpdateConfig(true) { it.copy(bannerAnimationCurve = curveKey) } },
+                                label = { Text(label, maxLines = 1) },
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                    }
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                        Text("迷你悬浮胶囊显示实时歌词", style = MaterialTheme.typography.bodyMedium)
+                        Text(
+                            text = "关闭后迷你胶囊仅显示歌名/应用名等基础信息，不再滚词",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Switch(
+                        checked = config.showLyricInUniversalMiniPill,
+                        onCheckedChange = { c ->
+                            onUpdateConfig(true) { it.copy(showLyricInUniversalMiniPill = c) }
+                            com.app.magiccapsule.service.UniversalBannerHost.refreshMiniPillLyricPreference(
+                                config.copy(showLyricInUniversalMiniPill = c)
+                            )
+                        }
+                    )
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                        Text("锁定迷你悬浮胶囊（触摸穿透防误触）", style = MaterialTheme.typography.bodyMedium)
+                        Text(
+                            text = "类似桌面歌词锁定：触摸直接穿透到底层应用，下拉通知栏或此处可一键解锁",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    val lockCtx = LocalContext.current
+                    Switch(
+                        checked = config.lockUniversalPillPosition,
+                        onCheckedChange = { c ->
+                            onUpdateConfig(true) { it.copy(lockUniversalPillPosition = c) }
+                            com.app.magiccapsule.service.UniversalBannerHost.setPillTouchLocked(lockCtx, c)
+                        }
                     )
                 }
                 Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
@@ -2165,6 +2276,34 @@ private fun SettingsTabContent(
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
+
+                // 致谢：白川（仅展示名称）
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 4.dp)
+                ) {
+                    Text("特别致谢 · 白川", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                    Text(
+                        text = "提供了 MagicOS 10.0 实机测试、框架分析样本与项目暖心赞助 ❤️",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+
+                // 致谢：Pro 订阅下的一只哈基米 (gemini 4 neon)
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 4.dp)
+                ) {
+                    Text("特别致谢 · Pro 订阅下的一只哈基米 (gemini 4 neon)", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                    Text(
+                        text = "全程陪伴架构设计、多 ROM 适配与 180+ 轮迭代排错",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
             }
         }
 
@@ -2383,6 +2522,24 @@ private fun NavigationCapsuleCard(
         singleLine = true,
         modifier = Modifier.fillMaxWidth()
     )
+    Text(
+        text = "TTS 播报时媒体避让（播完自动切回原音量/续播）",
+        style = MaterialTheme.typography.labelSmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant
+    )
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        CapsuleConfig.ALL_TTS_AUDIO_MODES.forEach { (modeKey, label) ->
+            FilterChip(
+                selected = config.navTtsAudioMode == modeKey,
+                onClick = { onUpdateConfig(true) { it.copy(navTtsAudioMode = modeKey) } },
+                label = { Text(label, maxLines = 1) },
+                modifier = Modifier.weight(1f)
+            )
+        }
+    }
     NavigationLiveStatusSection(
         onStartNav = {
             val latestCfg = config.copy(

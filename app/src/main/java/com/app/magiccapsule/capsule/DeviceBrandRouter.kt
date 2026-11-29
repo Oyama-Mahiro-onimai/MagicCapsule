@@ -59,7 +59,9 @@ object DeviceBrandRouter {
      *   此时自动判定为未就绪，无缝回退至通用悬浮横幅/迷你胶囊，避免用户端“既无实况窗又无悬浮窗”。
      */
     fun isNativeCapsuleReady(context: Context): Boolean = when (currentEngine) {
-        BrandEngine.HONOR_MAGIC_CAPSULE -> true
+        // MagicOS 10+ (Android 16 / API 36) 收紧了未进官方白名单的第三方旧版 CapsuleData 展示，
+        // 返回 false 自动激活 UniversalBannerHost 通用悬浮胶囊无缝兜底（MagicOS 8/9 保持原生胶囊直通）
+        BrandEngine.HONOR_MAGIC_CAPSULE -> Build.VERSION.SDK_INT < 36
         BrandEngine.HUAWEI_LIVE_CAPSULE -> HuaweiLiveCapsuleBridge.areLiveNotificationsEnabled(context)
         BrandEngine.ANDROID_LIVE_UPDATES -> AndroidLiveUpdateBridge.canPostPromotedNotifications(context)
         else -> false

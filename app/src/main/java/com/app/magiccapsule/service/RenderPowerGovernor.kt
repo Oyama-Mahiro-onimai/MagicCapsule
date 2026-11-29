@@ -1,6 +1,7 @@
 package com.app.magiccapsule.service
 
 import android.content.Context
+import android.hardware.display.DisplayManager
 import android.os.Build
 import android.os.PowerManager
 import android.view.Display
@@ -8,6 +9,10 @@ import android.view.Window
 import android.view.WindowManager
 import android.view.animation.DecelerateInterpolator
 import android.view.animation.Interpolator
+import android.view.animation.LinearInterpolator
+import android.view.animation.OvershootInterpolator
+import android.view.animation.PathInterpolator
+import com.app.magiccapsule.model.CapsuleConfig
 import com.app.magiccapsule.crash.AppLogger
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -58,17 +63,44 @@ object RenderPowerGovernor {
     val powerSavingLyricInterpolator: Interpolator = SteppedPowerSavingInterpolator(steps = 8)
     val fullRateSmoothInterpolator: Interpolator = DecelerateInterpolator()
 
+    private val nonlinearEnterExpo: Interpolator = PathInterpolator(0.22f, 1f, 0.36f, 1f)
+    private val nonlinearSmoothOut: Interpolator = PathInterpolator(0.16f, 1f, 0.3f, 1f)
+    private val nonlinearExitCubic: Interpolator = PathInterpolator(0.4f, 0f, 0.2f, 1f)
+    private val nonlinearSpringOvershoot: Interpolator = OvershootInterpolator(1.25f)
+    private val linearUniform: Interpolator = LinearInterpolator()
+
+    fun isLinearCurve(curve: String): Boolean = curve == CapsuleConfig.ANIM_CURVE_LINEAR
+
+    fun resolveEnterInterpolator(curve: String): Interpolator = when (curve) {
+        CapsuleConfig.ANIM_CURVE_LINEAR -> linearUniform
+        CapsuleConfig.ANIM_CURVE_NONLINEAR_SMOOTH -> nonlinearSmoothOut
+        else -> nonlinearEnterExpo
+    }
+
+    fun resolveExitInterpolator(curve: String): Interpolator = when (curve) {
+        CapsuleConfig.ANIM_CURVE_LINEAR -> linearUniform
+        else -> nonlinearExitCubic
+    }
+
+    fun resolveSnapBackInterpolator(curve: String): Interpolator = when (curve) {
+        CapsuleConfig.ANIM_CURVE_LINEAR -> linearUniform
+        CapsuleConfig.ANIM_CURVE_NONLINEAR_SMOOTH -> nonlinearSmoothOut
+        else -> nonlinearSpringOvershoot
+    }
+
     fun resolveDisplayHzBounds(context: Context): Pair<Float, Float> {
         if (cachedPeakHz > 0f && cachedMinHz > 0f) {
             return cachedMinHz to cachedPeakHz
         }
+        // 优先通过 DisplayManager 获取主屏 Display，避免 ApplicationContext 调用 context.display 抛出
+        // UnsupportedOperationException 导致 modes=0 被永久锁死在 60Hz！
         val display: Display? = runCatching {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                context.display ?: context.getSystemService(WindowManager::class.java)?.defaultDisplay
-            } else {
-                @Suppress("DEPRECATION")
-                context.getSystemService(WindowManager::class.java)?.defaultDisplay
-            }
+            context.getSystemService(DisplayManager::class.java)?.getDisplay(Display.DEFAULT_DISPLAY)
+        }.getOrNull() ?: runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) context.display else null
+        }.getOrNull() ?: runCatching {
+            @Suppress("DEPRECATION")
+            context.getSystemService(WindowManager::class.java)?.defaultDisplay
         }.getOrNull()
         val modes = runCatching { display?.supportedModes?.toList().orEmpty() }.getOrDefault(emptyList())
         val rates = modes.map { it.refreshRate }.filter { it >= 24f }
@@ -119,6 +151,11 @@ object RenderPowerGovernor {
      * 为悬浮窗 WindowManager.LayoutParams 写入目标 LOD 刷新率
      */
     fun applyOverlayParamsLod(lp: WindowManager.LayoutParams, context: Context, lod: RenderLod): Float {
+        if (lod == RenderLod.IDLE_LOW_POWER) {
+            // 静止态悬浮窗设为 0f，彻底交还系统 LTPO 自由降频（1Hz–60Hz），不干预整机刷新率调度
+            lp.preferredRefreshRate = 0f
+            return 0f
+        }
         val hz = getTargetHz(context, lod)
         lp.preferredRefreshRate = hz
         return hz

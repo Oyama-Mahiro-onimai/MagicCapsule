@@ -66,4 +66,11 @@ object SoCThreadPools {
     val monitorIoExecutor: ExecutorService by lazy {
         createPool("mc-io", 2, Process.THREAD_PRIORITY_LOWEST)
     }
+
+    /**
+     * 独立歌词网络拉取池（4 线程并发，避免慢速 HTTP 阻塞 monitorIoExecutor 导致 DiskCache / 监控任务饥饿）
+     */
+    val lrcNetworkExecutor: ExecutorService by lazy {
+        createPool("mc-lrc-net", 4, Process.THREAD_PRIORITY_BACKGROUND)
+    }
 }

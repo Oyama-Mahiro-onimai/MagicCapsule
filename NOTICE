@@ -1,8 +1,14 @@
 MagicCapsule (灵动胶囊助手)
-Copyright 2026 Oyama Mahiro, 北辞☪꯭᭄ꦿ
+Copyright © 2026 Oyama Mahiro, 北辞☪꯭᭄ꦿ & MagicCapsule Contributors
 
-This product is an original open-source Android application developed by
-Oyama Mahiro and 北辞☪꯭᭄ꦿ (https://github.com/Oyama-Mahiro-onimai/MagicCapsule).
+Original repository: https://github.com/Oyama-Mahiro-onimai/MagicCapsule
+
+Original source code in this repository is licensed under the GNU General
+Public License v3.0 (GPL-3.0). Any redistribution, fork, or derivative work
+incorporating code from this repository MUST:
+1. Retain all original copyright, author attribution, and repository notices;
+2. Clearly state any modifications made to the files;
+3. Release the complete corresponding source code under GPL-3.0.
 
 Special Acknowledgements:
 - Chan (Pro subscription support & feedback)
@@ -10,5 +16,5 @@ Special Acknowledgements:
 - 白川 (MagicOS 10.0 device testing, framework analysis samples & sponsorship)
 - Pro 订阅下的一只哈基米 (gemini 4 neon) (Architecture design & multi-ROM collaboration)
 
-All third-party open-source libraries used by this project are listed in
-THIRD_PARTY_LICENSES.md.
+Third-party open-source dependencies remain governed by their respective
+licenses — see THIRD_PARTY_LICENSES.md.

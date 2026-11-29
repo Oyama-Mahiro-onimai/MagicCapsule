@@ -1,6 +1,6 @@
 # Third-Party Open-Source Licenses
 
-MagicCapsule（灵动胶囊助手）仅依赖以下公开开源组件，不包含任何闭源二进制库或专有 SDK：
+MagicCapsule（灵动胶囊助手）仅依赖以下公开开源组件，不包含任何闭源二进制库或专有 SDK（Apache-2.0 与 GPL-3.0 完全兼容）：
 
 | 组件 | 项目地址 / 归属 | 开源协议 |
 | :--- | :--- | :--- |

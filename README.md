@@ -83,6 +83,6 @@ cp app/build/outputs/apk/release/app-release.apk ~/storage/downloads/MagicCapsul
 - **制作人**：Oyama Mahiro、北辞☪꯭᭄ꦿ
 - **特别致谢**：Chan（Pro 订阅支持与宝贵反馈）、Frazil 🧊（首批实机测试反馈）、白川（MagicOS 10.0 实机测试、框架分析样本与项目暖心赞助 ❤️）、Pro 订阅下的一只哈基米 (gemini 4 neon)（全程架构设计与多 ROM 迭代协作）
 
-## License & Governance
+## License
 
-本项目采用 [Apache License 2.0](LICENSE) 开源协议，版权与致谢声明见 [NOTICE](NOTICE)，第三方开源依赖见 [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md)，安全与隐私边界说明见 [SECURITY.md](SECURITY.md)。
+Copyright © 2026 [Oyama Mahiro](https://github.com/Oyama-Mahiro-onimai), 北辞☪꯭᭄ꦿ & MagicCapsule Contributors. Original source code in this repository is licensed under the **[GNU General Public License v3.0](LICENSE)**. Any fork, redistribution, or derivative work must preserve original author attribution and release its full corresponding source code under GPL-3.0. Third-party open-source dependencies (including AndroidX, Jetpack Compose, Kotlin, Material Symbols, and Shizuku API under Apache-2.0) remain governed by their respective licenses — see [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md), [NOTICE](NOTICE), and [SECURITY.md](SECURITY.md).

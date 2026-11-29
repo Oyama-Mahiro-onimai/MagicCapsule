@@ -79,7 +79,7 @@ cp app/build/outputs/apk/release/app-release.apk ~/storage/downloads/MagicCapsul
 ## 制作人与致谢
 
 - **制作人**：Oyama Mahiro、北辞☪꯭᭄ꦿ
-- **特别致谢**：Chan（Pro 订阅支持与宝贵反馈）、Frazil 🧊（首批实机测试反馈）
+- **特别致谢**：Chan（Pro 订阅支持与宝贵反馈）、Frazil 🧊（首批实机测试反馈）、白川  提供了 MagicOS 10.0 实机测试、框架分析样本与项目赞助 
 
 ## License
 

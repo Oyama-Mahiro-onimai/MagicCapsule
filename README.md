@@ -83,6 +83,6 @@ cp app/build/outputs/apk/release/app-release.apk ~/storage/downloads/MagicCapsul
 - **制作人**：Oyama Mahiro、北辞☪꯭᭄ꦿ
 - **特别致谢**：Chan（Pro 订阅支持与宝贵反馈）、Frazil 🧊（首批实机测试反馈）、白川（MagicOS 10.0 实机测试、框架分析样本与项目暖心赞助 ❤️）、Pro 订阅下的一只哈基米 (gemini 4 neon)（全程架构设计与多 ROM 迭代协作）
 
-## License
+## License & Governance
 
-[MIT](https://www.google.com/search?q=LICENSE)
+本项目采用 [Apache License 2.0](LICENSE) 开源协议，版权与致谢声明见 [NOTICE](NOTICE)，第三方开源依赖见 [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md)，安全与隐私边界说明见 [SECURITY.md](SECURITY.md)。

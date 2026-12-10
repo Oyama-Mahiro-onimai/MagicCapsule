@@ -1,21 +1,83 @@
-MIT License
+MagicCapsule Non-Commercial License (自定义禁止商用许可协议)
 
 Copyright (c) 2026 Oyama-Mahiro
+Official Repository: https://github.com/Oyama-Mahiro-onimai/MagicCapsule
 
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
+================================================================================
+ENGLISH VERSION
+================================================================================
 
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
+1. Personal & Non-Commercial Use
+   Permission is hereby granted, free of charge, to any person obtaining a copy
+   of this software, its compiled binaries (APK), and associated source code and
+   documentation files (the "Software"), to download, install, use, inspect,
+   study, and compile the Software strictly for personal, educational, and
+   non-commercial purposes.
 
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
+2. Prohibition of Commercial Use & Paid Redistribution
+   Without prior explicit written authorization from the copyright holder
+   (Oyama-Mahiro), ANY commercial use of this Software or any derivative work
+   based on it is strictly prohibited, including but not limited to:
+   - Selling, reselling, repackaging, bundling, or distributing the Software
+     (in source or binary/APK form) for money or any commercial benefit on
+     Xianyu (闲鱼), Taobao (淘宝), Pinduoduo (拼多多), app stores, websites,
+     paid groups/communities, or any other platform.
+   - Rebranding, skinning, injecting advertisements/trackers/paywalls, or
+     integrating the Software into any commercial product or paid service.
+
+3. Non-Commercial Redistribution & Attribution
+   Non-commercial redistribution or modification is permitted ONLY if ALL of
+   the following conditions are met:
+   - The full text of this LICENSE, the original copyright notice, and the
+     official repository URL (https://github.com/Oyama-Mahiro-onimai/MagicCapsule)
+     must be clearly preserved.
+   - The in-app free-software and anti-resale notice must NOT be removed,
+     hidden, or altered.
+   - Any modified version must be clearly marked as modified and must remain
+     strictly free and non-commercial under this same License.
+
+4. Commercial Licensing & Additional Rights
+   Any commercial use or rights not explicitly granted by this License require
+   prior written permission from the copyright holder.
+
+5. Disclaimer
+   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+   IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+   FITNESS FOR A PARTICULAR PURPOSE, AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+   AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES, OR OTHER
+   LIABILITY ARISING FROM, OUT OF, OR IN CONNECTION WITH THE SOFTWARE OR THE
+   USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+================================================================================
+中文版本（如与英文版存在歧义，以本协议禁止商用及防倒卖之核心原则为准）
+================================================================================
+
+1. 允许个人与非商业使用
+   特此免费授予任何获取本软件（含源码、文档及编译后的 APK 安装包）的个人用户
+   以下权限：在严格遵守本协议的前提下，可免费下载、安装、使用、学习、审计及
+   自行编译本软件，仅限个人与非商业用途。
+
+2. 严禁任何商业用途与付费倒卖
+   未经著作权人（Oyama-Mahiro）事先明确书面授权，严禁将本软件或其任何修改、
+   衍生版本用于任何商业用途，包括但不限于：
+   - 在闲鱼、淘宝、拼多多、小红书、网盘收费群、应用商店、第三方下载站或任何
+     其他渠道对本软件（源码或 APK）进行售卖、付费打包、倒卖、捆绑引流或变相
+     收费。
+   - 对本软件进行换皮套壳、修改包名冒充原创、植入广告/统计/付费墙，或将其集成
+     至任何商业产品或收费服务中。
+
+3. 非商业分发与署名要求
+   仅在同时满足以下全部条件时，才允许非商业性质的转载或二次修改：
+   - 完整保留本 LICENSE 全文、原始版权声明及唯一官方仓库地址
+     （https://github.com/Oyama-Mahiro-onimai/MagicCapsule）。
+   - 不得删除、隐藏或篡改应用内自带的免费声明与防倒卖提示。
+   - 修改后的衍生版本必须明确标注修改说明，且同样必须免费并遵循本非商用协议。
+
+4. 商业授权与保留权利
+   本协议未明确授予的一切权利（包括但不限于商业授权、预装合作等）均归著作权人
+   保留，如需商业使用必须事先联系著作权人获取书面许可。
+
+5. 免责声明
+   本软件按“原样（AS IS）”提供，不附带任何明示或默示的担保。在任何情况下，
+   作者或著作权人均不对因使用、修改或分发本软件而产生的任何直接或间接损失
+   承担责任。

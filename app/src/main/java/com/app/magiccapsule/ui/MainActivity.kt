@@ -173,6 +173,35 @@ class MainActivity : ComponentActivity() {
             com.app.magiccapsule.service.RenderPowerGovernor.RenderLod.IDLE_LOW_POWER
         )
     }
+
+    override fun dispatchTouchEvent(ev: MotionEvent?): Boolean {
+        if (ev != null) {
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN, MotionEvent.ACTION_MOVE -> {
+                    lodHandler.removeCallbacks(idleLodRunnable)
+                    com.app.magiccapsule.service.RenderPowerGovernor.applyWindowLod(
+                        window,
+                        this,
+                        com.app.magiccapsule.service.RenderPowerGovernor.RenderLod.HIGH_FPS
+                    )
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    scheduleIdleLodDrop(2500L)
+                }
+            }
+        }
+        return super.dispatchTouchEvent(ev)
+    }
+
+    override fun onPause() {
+        super.onPause()
+        lodHandler.removeCallbacks(idleLodRunnable)
+        com.app.magiccapsule.service.RenderPowerGovernor.applyWindowLod(
+            window,
+            this,
+            com.app.magiccapsule.service.RenderPowerGovernor.RenderLod.IDLE_LOW_POWER
+        )
+    }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)

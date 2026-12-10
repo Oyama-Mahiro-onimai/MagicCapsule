@@ -1,5 +1,11 @@
 # MagicCapsule（灵动胶囊助手）
 
+<p align="center">
+  <img src="https://img.shields.io/badge/Platform-Android-3DDC84?logo=android&logoColor=white" alt="Android" />
+  <img src="https://img.shields.io/badge/Language-Kotlin-7F52FF?logo=kotlin&logoColor=white" alt="Kotlin" />
+</p>
+
+
 一个基于 **Jetpack Compose + Material 3 Expressive** 构建的开源 Android 应用（`minSdk = 31` / `compileSdk = 35` / `targetSdk = 35`），面向多品牌国产定制 ROM 与原生 Android 16+，提供**原生灵动胶囊 / 实况窗 / Live Updates** 与**全品牌通用悬浮横幅 / 迷你胶囊 / 贴边圆点**双引擎实时同步体验，免 Root 即可覆盖通知镜像、音乐与视频双源同控、实时 LRC 歌词、多地图融合导航、本地防撤回日志与全链路手动自检。
 
 ## 核心特性（v213.0.0）
